@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mp4-to-mp3"
+version = "1.0.0"
+description = "Extract the audio from MP4 videos and save it as MP3"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = ["imageio-ffmpeg>=0.6.0"]
+
+[project.urls]
+Homepage = "https://github.com/sw-aka/MP4-to-MP3"
+
+[project.scripts]
+mp4-to-mp3 = "mp4_to_mp3:main"
+
+[tool.setuptools]
+py-modules = ["mp4_to_mp3"]
