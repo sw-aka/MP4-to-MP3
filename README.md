@@ -1,37 +1,77 @@
-# MP4-to-MP3
-Simple tool to extract audio from MP4 files and save the audio as an MP3 file.
+# MP4 to MP3
 
-## Table of Contents
-- [Installation](#installation)
-- [Usage](#usage)
-- [Contributing](#contributing)
-- [License](#license)
+Extract the audio from MP4 videos and save it as MP3, from the command line.
+Everything runs on your computer: your files are not uploaded anywhere.
 
-## Installation
-1. Clone the repository:
+![Terminal: converting one video, then a folder of three videos into a Music folder](docs/demo.gif)
+
+## Install
+
+With [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
 ```bash
- git clone https://github.com/sw-aka/MP4-to-MP3.git
+uv tool install git+https://github.com/sw-aka/MP4-to-MP3
 ```
 
-2. Install dependencies:
+Or with [pipx](https://pipx.pypa.io/): `pipx install git+https://github.com/sw-aka/MP4-to-MP3`
+
+To convert one file without installing anything permanently:
+
 ```bash
- pip install -r requirements.txt
- ```
+uvx --from git+https://github.com/sw-aka/MP4-to-MP3 mp4-to-mp3 video.mp4
+```
 
-## Usage
-1. Move MP4 files into input folder ```INPUT_VIDEOS```
-2. Run ```main.py```:
- ```bash
- python main.py
- ```
-3. Output MP3 files are saved in ```OUTPUT_AUDIO```
+## Use
 
-## Contributing
-1. Fork the repository.
-2. Create a new branch: `git checkout -b feature-name`.
-3. Make your changes.
-4. Push your branch: `git push origin feature-name`.
-5. Create a pull request.
+```bash
+mp4-to-mp3 video.mp4               # saves video.mp3 next to it
+mp4-to-mp3 "My holiday.mp4" b.mp4  # several files
+mp4-to-mp3 Videos                  # every video in a folder
+mp4-to-mp3 Videos -o Music         # save the MP3s in another folder
+```
 
-## License
-This project is licensed under the [MIT License](LICENSE).
+- An MP3 that already exists is skipped. Add `--force` to replace it.
+- From a folder, `.mp4`, `.m4v` and `.mov` files are converted. Subfolders are not searched.
+- If one file fails, for example because it has no audio track, the others are still converted.
+- Stereo MP3s are saved at 128 kbps, mono ones at a lower rate. Your videos are never changed.
+
+## Requirements
+
+- macOS, Windows or Linux
+- Python 3.9 or newer (uv downloads it for you if you have none)
+- [Git](https://git-scm.com/downloads), for the install commands above
+
+You do not need to install ffmpeg. The conversion is done by a copy of
+[ffmpeg](https://ffmpeg.org) that comes with the
+[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) package, a download
+of about 20 to 65 MB. On systems that package has no ffmpeg for, such as Alpine
+Linux, install ffmpeg yourself and it will be used instead.
+
+## Run from a copy of the repository
+
+```bash
+git clone https://github.com/sw-aka/MP4-to-MP3.git
+cd MP4-to-MP3
+pip install -r requirements.txt
+python main.py
+```
+
+With no arguments, this converts every video in `INPUT_VIDEOS` and saves the
+MP3s in `OUTPUT_AUDIO`, replacing any from an earlier run.
+
+## Update or uninstall
+
+```bash
+uv tool upgrade mp4-to-mp3
+uv tool uninstall mp4-to-mp3
+```
+
+With pipx, use `pipx upgrade` and `pipx uninstall`.
+
+## Licence
+
+[MIT](LICENSE). ffmpeg and imageio-ffmpeg are separate downloads with their own
+licences.
+
+The example files are a clip from [Big Buck Bunny](https://peach.blender.org),
+© Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
