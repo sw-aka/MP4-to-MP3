@@ -26,10 +26,12 @@ QUALITY = {
 }
 
 # Phones store where a video was recorded. Setting these tags to nothing keeps
-# the place out of the MP3, which people may share. Upper and lower case match.
+# the place out of the MP3, which people may share. ffmpeg ignores their case.
+# These are the usual ones. Others need a second run, see Report.places.
 PRIVATE_TAGS = [
     "location", "location-eng", "recording_location",
-    "com.apple.quicktime.location.ISO6709", "com.apple.quicktime.location.name",
+    "com.apple.quicktime.location.iso6709", "com.apple.quicktime.location.name",
+    "com.apple.quicktime.location.accuracy.horizontal",
 ]
 
 DESCRIPTION = """\
@@ -164,7 +166,7 @@ class Report:
         self.tracks = {}  # language of each audio track, by stream number
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
-        self.places = set()  # tags with a place that are not in PRIVATE_TAGS
+        self.places = set()  # other tags with a place, such as LOCATION-nor
         self.error = None
 
     def read(self, line):
@@ -183,8 +185,8 @@ class Report:
         ):
             if self.used is None:  # later ones describe the MP3
                 self.tracks[int(found[1])] = found[2]
-        elif found := re.match(r"\[info\]     (location-\w{3}) *: ", line):
-            if found[1] not in PRIVATE_TAGS:
+        elif found := re.match(r"(?i)\[info\]     ([^ :=]*location[^ :=]*) *: ", line):
+            if found[1].lower() not in PRIVATE_TAGS:
                 self.places.add(found[1])
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
@@ -271,7 +273,7 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             ) from error
         options += QUALITY[quality]
         worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
-        if worked and report.places:  # marked with a language, such as location-nor
+        if worked and report.places:
             for tag in report.places:
                 options += ["-metadata", f"{tag}="]
             worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
