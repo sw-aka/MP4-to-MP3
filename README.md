@@ -33,7 +33,7 @@ mp4-to-mp3 Videos -o Music         # save the MP3s in another folder
 - An MP3 that already exists is skipped. Add `--force` to replace it.
 - From a folder, `.mp4`, `.m4v` and `.mov` files are converted. Subfolders are not searched.
 - If one file fails, for example because it has no audio track, the others are still converted.
-- Stereo MP3s are saved at 128 kbps, mono ones at a lower rate. Your videos are never changed.
+- Most stereo MP3s are saved at 128 kbps. Mono and low-quality audio uses less. Your videos are never changed.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ mp4-to-mp3 Videos -o Music         # save the MP3s in another folder
 You do not need to install ffmpeg. The conversion is done by a copy of
 [ffmpeg](https://ffmpeg.org) that comes with the
 [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) package, a download
-of about 20 to 65 MB. On systems that package has no ffmpeg for, such as Alpine
+of about 20 to 70 MB. On systems that package has no ffmpeg for, such as Alpine
 Linux, install ffmpeg yourself and it will be used instead.
 
 ## Run from a copy of the repository
