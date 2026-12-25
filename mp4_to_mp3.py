@@ -84,6 +84,11 @@ def same_file(one, other):
     return one.samefile(other)
 
 
+def columns(text):
+    """Room the text needs on a terminal. Asian scripts and emoji are wide."""
+    return sum(2 if char > "\u10ff" else 1 for char in text)
+
+
 class LiveLine:
     """One line on the terminal that is redrawn. Silent when piped."""
 
@@ -102,21 +107,23 @@ class LiveLine:
             return
         # Line breaks and control codes in a name would spoil the line
         name = "".join(char if char.isprintable() else "?" for char in name)
-        # Some characters are two columns wide, so halve the room for the name
-        room = self.width() - len(before) - len(after) - 5
-        if 2 * len(name) > room:
-            name = name[: max(room // 2, 0)] + "..."
+        room = self.width() - len(before) - len(after) - 1
+        if columns(name) > room:
+            while name and columns(name) > room - 3:
+                name = name[:-1]
+            name += "..."
         text = before + name + after
         if text != self.text:
-            self.clear()
-            print(text, end="", file=sys.stderr, flush=True)
-            self.text = text
+            self.draw(text)
 
     def clear(self):
         if self.text:
-            blank = " " * (self.width() - 1)
-            print(f"\r{blank}\r", end="", file=sys.stderr, flush=True)
-            self.text = ""
+            self.draw("")
+
+    def draw(self, text):
+        blank = " " * (self.width() - 1)
+        print(f"\r{blank}\r{text}", end="", file=sys.stderr, flush=True)
+        self.text = text
 
 
 class Report:
