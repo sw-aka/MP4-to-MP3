@@ -238,7 +238,7 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
                 raise ConversionError("this video has no audio track")
             if track and track > len(report.tracks):
                 raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
-            raise ConversionError(f"ffmpeg could not convert it ({report.error})")
+            raise ConversionError(f"ffmpeg could not convert it ({report.error or 'it stopped unexpectedly'})")
         if report.silent:
             raise ConversionError(
                 "no sound could be read. The video may be damaged or only partly downloaded"
