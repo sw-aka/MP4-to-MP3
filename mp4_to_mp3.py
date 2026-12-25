@@ -177,6 +177,7 @@ class Report:
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
+        self.places = set()  # tags with a place that are not in PRIVATE_TAGS
         self.error = None
 
     def choices(self):
@@ -208,6 +209,9 @@ class Report:
                 self.tracks[int(found[1])] = found[2]
                 if found[3]:
                     self.unreadable.add(int(found[1]))
+        elif found := re.match(r"\[info\]     (location-\w{3}) *: ", line):
+            if found[1] not in PRIVATE_TAGS:
+                self.places.add(found[1])
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
@@ -294,16 +298,17 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
             ) from error
-        worked, report = run_ffmpeg(
-            ffmpeg, video, partial, options + QUALITY[quality], progress
-        )
+        options += QUALITY[quality]
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
         choices = report.choices()
         if not worked and not track and choices and report.unreadable:
             # iPhones can put a spatial track that ffmpeg cannot read first
-            worked, report = run_ffmpeg(
-                ffmpeg, video, partial,
-                ["-map", f"0:a:{min(choices) - 1}"] + QUALITY[quality], progress,
-            )
+            options += ["-map", f"0:a:{min(choices) - 1}"]
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
+        if worked and report.places:  # marked with a language, such as location-nor
+            for tag in report.places:
+                options += ["-metadata", f"{tag}="]
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
         if not worked:
             if not report.opened and not report.error:
                 raise ConversionError(
