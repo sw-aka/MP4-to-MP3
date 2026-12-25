@@ -164,6 +164,7 @@ class Report:
         self.tracks = {}  # language of each audio track, by stream number
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
+        self.places = set()  # tags with a place that are not in PRIVATE_TAGS
         self.error = None
 
     def read(self, line):
@@ -182,6 +183,9 @@ class Report:
         ):
             if self.used is None:  # later ones describe the MP3
                 self.tracks[int(found[1])] = found[2]
+        elif found := re.match(r"\[info\]     (location-\w{3}) *: ", line):
+            if found[1] not in PRIVATE_TAGS:
+                self.places.add(found[1])
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
@@ -265,9 +269,12 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
             ) from error
-        worked, report = run_ffmpeg(
-            ffmpeg, video, partial, options + QUALITY[quality], progress
-        )
+        options += QUALITY[quality]
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
+        if worked and report.places:  # marked with a language, such as location-nor
+            for tag in report.places:
+                options += ["-metadata", f"{tag}="]
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
         if not worked:
             if not report.opened:
                 raise ConversionError(
