@@ -1,6 +1,6 @@
 # MP4 to MP3
 
-Extract the audio from MP4 videos and save it as MP3, from the command line.
+Save the sound of a video as an MP3, from the command line.
 Everything runs on your computer: your files are not uploaded anywhere.
 
 ![Terminal: converting one video, then a folder of three videos into a Music folder](docs/demo.gif)
@@ -35,18 +35,30 @@ Convert several, with quotes around names that contain spaces:
 mp4-to-mp3 "My holiday.mp4" interview.mp4
 ```
 
-Convert every video in a folder, and save the MP3s in another folder:
+Convert every video in a folder. Without `-o`, each MP3 is saved next to its video:
 
 ```bash
 mp4-to-mp3 Videos -o Music
 ```
 
+- It reads MP4, M4V, MOV, MKV, WebM and AVI videos. Subfolders are not searched.
+- Titles, artists and chapters in the video are kept in the MP3.
 - An MP3 that already exists is skipped. Add `--force` to replace it.
-- From a folder, `.mp4`, `.m4v` and `.mov` files are converted. Subfolders are not searched.
 - If one file fails, for example because it has no audio track, the others are still converted.
-- Most stereo MP3s are saved at 128 kbps. Mono and low-quality audio uses less.
-- If a video has several audio tracks, for example two languages, only one is saved.
 - Your videos are never changed.
+
+| Option | What it does |
+|---|---|
+| `-o FOLDER` | Saves the MP3s in this folder. |
+| `-f`, `--force` | Replaces MP3s that already exist. |
+| `--quality high` | Makes larger files that sound better. Without it, most stereo MP3s are 128 kbps. |
+| `--track 2` | Saves the second audio track, for example another language, as `video.track2.mp3`. |
+
+If a video has several audio tracks and you do not choose one, the tool saves one
+and lists the others.
+
+For scripts: the exit code is 0 if everything was saved or skipped, 1 if
+something failed, 2 for a wrong command and 130 if it was stopped.
 
 ## Requirements
 
@@ -86,10 +98,8 @@ MP3s in `OUTPUT_AUDIO`, replacing any from an earlier run.
 
 ## Update or uninstall
 
-```bash
-uv tool upgrade mp4-to-mp3
-uv tool uninstall mp4-to-mp3
-```
+- Update: `uv tool upgrade mp4-to-mp3`
+- Uninstall: `uv tool uninstall mp4-to-mp3`
 
 With pipx, use `pipx upgrade` and `pipx uninstall`.
 
