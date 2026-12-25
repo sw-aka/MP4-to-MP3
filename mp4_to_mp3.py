@@ -204,7 +204,7 @@ class Report:
         elif found := re.match(
             # Four spaces: ffmpeg 4.3 and older, and tracks 9.0 lists as a group
             r"\[info\]   (?:  )?Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?"
-            r": Audio: (none|apple_apac)?",
+            r": Audio: (none|apple_apac|ac4|mpegh_3d_audio)?",
             line,
         ):
             if self.used is None:  # later ones describe the MP3
@@ -303,8 +303,9 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         options += QUALITY[quality]
         worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
         choices = report.choices()
-        if not worked and not track and choices and report.unreadable:
-            # iPhones can put a spatial track that ffmpeg cannot read first
+        # iPhones can put a spatial track that ffmpeg cannot read first
+        wrong = report.unreadable and (report.used is None or report.used in report.unreadable)
+        if not worked and wrong and choices and not track:
             options += ["-map", f"0:a:{min(choices) - 1}"]
             worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
         if worked and report.places:
