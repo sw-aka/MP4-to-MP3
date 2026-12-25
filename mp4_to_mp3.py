@@ -1,20 +1,48 @@
-"""Extract the audio from MP4 videos and save it as MP3."""
+"""Save the sound of a video as an MP3."""
 
 import argparse
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
-
-import imageio_ffmpeg
 
 # Used when no paths are given
 INPUT_DIRECTORY = Path("INPUT_VIDEOS")
 OUTPUT_DIRECTORY = Path("OUTPUT_AUDIO")
 
 # File types picked up from a folder
-VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov"}
+VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
+
+# What ffmpeg may read, whatever the file is called. Never add playlist
+# formats: a playlist named .mp4 could make ffmpeg read other local files.
+INPUT_FORMATS = "mov,matroska,avi,mpegts"
+
+QUALITY = {
+    "normal": [],  # ffmpeg's default: 128 kbps for most stereo sound
+    "high": ["-q:a", "0"],  # LAME's best variable rate
+}
+
+DESCRIPTION = """\
+Save the sound of a video as an MP3. Your videos are never changed.
+
+  mp4-to-mp3 video.mp4            saves video.mp3 next to it
+  mp4-to-mp3 "My holiday.mp4"     use quotes if the name has spaces
+  mp4-to-mp3 Videos -o Music      a whole folder, saved in Music
+"""
+
+EPILOG = f"""\
+Video types: MP4, M4V, MOV, MKV, WebM and AVI. Subfolders are not searched.
+
+With no PATH and no -o, every video in {INPUT_DIRECTORY} is converted into
+{OUTPUT_DIRECTORY}, replacing MP3s from earlier runs.
+If a name starts with a dash, write ./ before it: ./-name.mp4
+
+Exit codes: 0 all saved or skipped, 1 something failed, 2 wrong command,
+130 stopped.
+"""
 
 
 class ConversionError(Exception):
@@ -32,54 +60,200 @@ def find_videos(path):
             and entry.is_file()
         )
         if not videos:
-            raise ConversionError("no MP4, M4V or MOV files in this folder")
+            raise ConversionError("no videos in this folder (subfolders are not searched)")
         return videos
-    if not path.exists():
-        raise ConversionError("file not found")
-    return [path]
+    if path.exists():
+        return [path]
+    if "*" in path.name:  # Windows does not expand *.mp4 itself
+        if videos := sorted(path.parent.glob(path.name)):
+            return videos
+    if '"' in str(path) and "\\" in str(path):
+        # Windows reads "C:\My Videos\" as if the last quote were in the name
+        raise ConversionError("not found. Remove the backslash before the closing quote")
+    raise ConversionError("file not found")
 
 
-def convert(ffmpeg, video, output):
-    """Write the audio of video to output. Return a warning, or None."""
-    output.parent.mkdir(parents=True, exist_ok=True)
+def same_file(one, other):
+    if one.stat().st_ino == 0:  # some Windows network drives number no files
+        return one.resolve() == other.resolve()
+    return one.samefile(other)
+
+
+class LiveLine:
+    """One line on the terminal that is redrawn. Silent when piped."""
+
+    def __init__(self):
+        self.enabled = sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
+        self.text = ""
+
+    def show(self, before, name, after=""):
+        if not self.enabled:
+            return
+        # Some characters are two columns wide, so halve the room for the name
+        room = shutil.get_terminal_size().columns - len(before) - len(after) - 5
+        if 2 * len(name) > room:
+            name = name[: max(room // 2, 0)] + "..."
+        text = before + name + after
+        if text != self.text:
+            self.clear()
+            print(text, end="", file=sys.stderr, flush=True)
+            self.text = text
+
+    def clear(self):
+        if self.text:
+            blank = " " * (shutil.get_terminal_size().columns - 1)
+            print(f"\r{blank}\r", end="", file=sys.stderr, flush=True)
+            self.text = ""
+
+
+class Report:
+    """What ffmpeg said about one video."""
+
+    def __init__(self):
+        self.opened = False
+        self.duration = 0
+        self.tracks = []  # (stream number, language) of each audio track
+        self.used = None  # stream number of the saved track
+        self.error = None
+
+    def read(self, line):
+        """Take in one line. Return how much is done in percent, if it says so."""
+        if found := re.match(r"out_time_us=(\d+)", line):
+            if self.duration:
+                return min(int(found[1]) / 10_000 / self.duration, 100)
+        elif line.startswith("[info] Input #0"):
+            self.opened = True
+        elif found := re.match(r"\[info\]   Duration: (\d+):(\d+):([\d.]+)", line):
+            self.duration = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3])
+        elif found := re.match(r"\[info\]   Stream #0:(\d+) -> ", line):
+            self.used = found[1]
+        elif found := re.match(
+            r"\[info\]   Stream #0:(\d+)(?:\[\w+\])?(?:\((\w+)\))?: Audio: ", line
+        ):
+            if self.used is None:  # later ones describe the MP3
+                self.tracks.append((found[1], found[2]))
+        elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
+            self.error = found[1]
+        return None
+
+
+def run_ffmpeg(ffmpeg, video, output, options, progress):
+    """Run ffmpeg to the end. Return whether it worked, and a Report."""
+    report = Report()
+    command = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y"]
+    command += ["-loglevel", "level+info", "-progress", "pipe:2"]
+    # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4" as
+    # options or protocols.
+    command += ["-format_whitelist", INPUT_FORMATS, "-i", f"file:{video}"]
+    command += [*options, "-vn", f"file:{output}"]
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    ) as process:
+        try:
+            for line in process.stderr:
+                percent = report.read(line.rstrip())
+                if percent is not None:
+                    progress(percent)
+        except BaseException:
+            process.kill()
+            raise
+    return process.returncode == 0, report
+
+
+def convert(ffmpeg, video, output, track, quality, progress):
+    """Write the sound of video to output. Return a Report."""
+    try:
+        with open(video, "rb"):
+            pass
+    except OSError as error:
+        raise ConversionError(f"cannot read it ({error.strerror})") from error
 
     # Write to a temporary file so that a failed or interrupted conversion
     # never leaves a broken MP3 or damages an existing one.
     partial = output.with_name(f".mp4-to-mp3-{os.getpid()}.mp3")
     try:
-        result = subprocess.run(
-            # "-f mov" accepts only MP4, M4V and MOV content. Otherwise a
-            # playlist named .mp4 could make ffmpeg read other local files.
-            # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4"
-            # as options or protocols.
-            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-            + ["-f", "mov", "-i", f"file:{video}", "-vn", f"file:{partial}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial.touch()
+    except OSError as error:
+        raise ConversionError(
+            f"cannot write to the folder {output.parent} ({error.strerror})"
+        ) from error
+
+    options = ["-map", f"0:a:{track - 1}"] if track else []
+    try:
+        worked, report = run_ffmpeg(
+            ffmpeg, video, partial, options + QUALITY[quality], progress
         )
-        messages = result.stderr.strip().splitlines()
-        if result.returncode != 0:
-            if "does not contain any stream" in result.stderr:
+        if not worked:
+            if not report.opened:
+                raise ConversionError(
+                    "this is not a video that can be read. It may be damaged, "
+                    "only partly downloaded, or another type of file"
+                )
+            if not report.tracks:
                 raise ConversionError("this video has no audio track")
-            raise ConversionError(messages[-1] if messages else "ffmpeg failed")
-        os.replace(partial, output)
+            if track and track > len(report.tracks):
+                raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
+            raise ConversionError(report.error or "ffmpeg failed")
+        try:
+            os.replace(partial, output)
+        except PermissionError as error:  # Windows, while a player has it open
+            raise ConversionError(
+                f"cannot replace {output}. Close any program that is using it"
+            ) from error
     finally:
-        partial.unlink(missing_ok=True)
-    return messages[-1] if messages else None
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:  # Windows, if ffmpeg has not quite ended
+            pass
+    return report
+
+
+def list_tracks(report):
+    """Describe the audio tracks, for example "2 audio tracks: 1 (eng), 2 (fra)"."""
+    names = [
+        f"{number} ({language})" if language and language != "und" else str(number)
+        for number, (_, language) in enumerate(report.tracks, 1)
+    ]
+    return f"{len(names)} audio track{'s' * (len(names) > 1)}: {', '.join(names)}"
+
+
+def print_notes(video, report, track):
+    if report.error:
+        print(f"Warning: {video} may be damaged: {report.error}", file=sys.stderr)
+    if len(report.tracks) > 1 and not track:
+        saved = [
+            f" Saved track {number}."
+            for number, (stream, _) in enumerate(report.tracks, 1)
+            if stream == report.used
+        ]
+        print(
+            f"Note: {video} has {list_tracks(report)}.{''.join(saved)} "
+            "To choose another, add --track NUMBER",
+            file=sys.stderr,
+        )
+
+
+def track_number(text):
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text} is not a track number like 1 or 2")
+    return int(text)
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
         prog="mp4-to-mp3",
-        description="Extract the audio from MP4 videos and save it as MP3.",
-        epilog=f"With no paths and no -o, every video in {INPUT_DIRECTORY} is converted "
-        f"into {OUTPUT_DIRECTORY}, replacing MP3s from earlier runs. "
-        "If a name starts with a dash, write ./ before it: ./-name.mp4",
+        usage="%(prog)s [options] PATH [PATH ...]",
+        description=DESCRIPTION,
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "paths", nargs="*", type=Path, metavar="PATH", help="a video or a folder of videos"
+        "paths", nargs="*", type=Path, metavar="PATH", help="a video, or a folder of videos"
     )
     parser.add_argument(
         "-o", "--output", type=Path, metavar="FOLDER",
@@ -88,12 +262,27 @@ def parse_arguments():
     parser.add_argument(
         "-f", "--force", action="store_true", help="replace MP3s that already exist"
     )
+    parser.add_argument(
+        "--quality", choices=QUALITY, default="normal",
+        help="normal (default), or high for larger files",
+    )
+    parser.add_argument(
+        "--track", type=track_number, metavar="NUMBER",
+        help="which audio track to save, if there are several",
+    )
     arguments = parser.parse_args()
+
+    output = arguments.output
+    if output and not output.is_dir():
+        if output.exists():
+            parser.error(f"-o needs a folder, and {output} is a file")
+        if output.suffix.lower() == ".mp3":
+            parser.error(f"-o needs a folder, not a file name: {output}")
     if not arguments.paths:
         if not INPUT_DIRECTORY.is_dir():
-            parser.error(f"give a video or a folder (no {INPUT_DIRECTORY} folder here)")
+            parser.error('give a video or a folder, for example: mp4-to-mp3 "My holiday.mp4"')
         arguments.paths = [INPUT_DIRECTORY]
-        if arguments.output is None:
+        if output is None:
             arguments.output = OUTPUT_DIRECTORY
             arguments.force = True
     return arguments
@@ -101,42 +290,77 @@ def parse_arguments():
 
 def run():
     arguments = parse_arguments()
+
+    import imageio_ffmpeg  # Slow to load, and --help does not need it
+
     try:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     except RuntimeError:
         sys.exit("No bundled ffmpeg for this system. Install ffmpeg and try again.")
 
-    failed = False
+    live = LiveLine()
+    failed = skipped = 0
     written = []
+
+    def fail(path, error):
+        nonlocal failed
+        failed += 1
+        live.clear()
+        print(f"Failed: {path}: {error}", file=sys.stderr)
+
+    videos = []
     for path in arguments.paths:
         try:
-            videos = find_videos(path)
-        except (ConversionError, OSError) as error:
-            print(f"Failed: {path}: {error}", file=sys.stderr)
-            failed = True
-            continue
+            videos += find_videos(path)
+        except ConversionError as error:
+            fail(path, error)
+        except OSError as error:
+            fail(path, f"cannot open it ({error.strerror})")
+    together = Path(" ".join(map(str, arguments.paths)))
+    if failed and len(arguments.paths) > 1 and together.exists():
+        print(f'Names with spaces need quotes: "{together}"', file=sys.stderr)
 
-        for video in videos:
-            output = (arguments.output or video.parent) / f"{video.stem}.mp3"
-            try:
-                if output.exists():
-                    # samefile, because a.mp3 and A.mp3 can be one file
-                    if any(output.samefile(other) for other in written):
-                        raise ConversionError(f"{output} was already made in this run")
-                    if output.samefile(video):
-                        raise ConversionError("this is already an MP3")
-                    if not arguments.force:
-                        print(f"Skipped: {output} already exists (--force replaces it)")
-                        continue
-                warning = convert(ffmpeg, video, output)
-            except (ConversionError, OSError) as error:
-                print(f"Failed: {video}: {error}", file=sys.stderr)
-                failed = True
-                continue
-            written.append(output)
-            print(f"Saved: {output}", flush=True)
-            if warning:
-                print(f"Warning: {video} may be damaged: {warning}", file=sys.stderr)
+    ending = f".track{arguments.track}.mp3" if arguments.track else ".mp3"
+    for number, video in enumerate(videos, 1):
+        output = (arguments.output or video.parent) / f"{video.stem}{ending}"
+        before = f"Converting {number} of {len(videos)}: " if len(videos) > 1 else "Converting "
+        try:
+            if output.exists():
+                # samefile, because a.mp3 and A.mp3 can be one file
+                if any(same_file(output, other) for other in written):
+                    raise ConversionError(
+                        f"{output} was already made in this run. Rename this "
+                        "video, or save it in another folder with -o"
+                    )
+                if same_file(output, video):
+                    raise ConversionError("this is already an MP3")
+                if not arguments.force:
+                    skipped += 1
+                    live.clear()
+                    print(f"Skipped: {output} already exists (--force replaces it)", flush=True)
+                    continue
+            live.show(before, video.name)
+            report = convert(
+                ffmpeg, video, output, arguments.track, arguments.quality,
+                lambda percent: live.show(before, video.name, f"  {percent:.0f}%"),
+            )
+        except ConversionError as error:
+            fail(video, error)
+            continue
+        except OSError as error:
+            fail(video, error.strerror or error)
+            continue
+        finally:
+            live.clear()
+        written.append(output)
+        print(f"Saved: {output}", flush=True)
+        print_notes(video, report, arguments.track)
+
+    if len(videos) > 1:
+        print(
+            f"Done: {len(written)} saved, {skipped} skipped, {failed} failed",
+            file=sys.stderr,
+        )
     return 1 if failed else 0
 
 
@@ -145,14 +369,17 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="backslashreplace")
     # Closing the terminal or stopping the program cleans up like Ctrl-C does
-    for name in ("SIGHUP", "SIGTERM"):
-        number = getattr(signal, name, None)  # Windows has no SIGHUP
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+        number = getattr(signal, name, None)  # not every system has them all
         if number and signal.getsignal(number) == signal.SIG_DFL:
             signal.signal(number, signal.default_int_handler)
     try:
         sys.exit(run())
     except KeyboardInterrupt:
         sys.exit(130)
+    except BrokenPipeError:  # for example: mp4-to-mp3 Videos | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
 
 
 if __name__ == "__main__":
