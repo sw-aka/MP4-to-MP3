@@ -23,11 +23,22 @@ uvx --from git+https://github.com/sw-aka/MP4-to-MP3 mp4-to-mp3 video.mp4
 
 ## Use
 
+Convert one video. This saves `video.mp3` next to it:
+
 ```bash
-mp4-to-mp3 video.mp4               # saves video.mp3 next to it
-mp4-to-mp3 "My holiday.mp4" b.mp4  # several files
-mp4-to-mp3 Videos                  # every video in a folder
-mp4-to-mp3 Videos -o Music         # save the MP3s in another folder
+mp4-to-mp3 video.mp4
+```
+
+Convert several, with quotes around names that contain spaces:
+
+```bash
+mp4-to-mp3 "My holiday.mp4" interview.mp4
+```
+
+Convert every video in a folder, and save the MP3s in another folder:
+
+```bash
+mp4-to-mp3 Videos -o Music
 ```
 
 - An MP3 that already exists is skipped. Add `--force` to replace it.
@@ -60,9 +71,15 @@ pip install -r requirements.txt
 python main.py
 ```
 
-On Windows, use `py -m venv .venv` and `.venv\Scripts\activate` instead. The
-virtual environment is needed because some systems, such as Homebrew's Python,
-refuse a plain `pip install`.
+The virtual environment is needed because some systems, such as Homebrew's
+Python, refuse a plain `pip install`. On Windows, use these commands instead of
+the last four:
+
+```bat
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python main.py
+```
 
 With no arguments, this converts every video in `INPUT_VIDEOS` and saves the
 MP3s in `OUTPUT_AUDIO`, replacing any from an earlier run.
