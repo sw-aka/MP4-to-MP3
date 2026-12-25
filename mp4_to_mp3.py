@@ -116,7 +116,8 @@ def find_videos(path):
         raise ConversionError("not found. Remove the backslash before the closing quote")
     if re.match("https?:", str(path)):
         raise ConversionError("this is a web address. Download the video first")
-    raise ConversionError("file not found")
+    where = "" if path.is_absolute() else f" in {Path.cwd()}"
+    raise ConversionError(f"file not found{where}")
 
 
 def identity(path):
@@ -462,6 +463,13 @@ def run():
     together = " ".join(map(str, arguments.paths))
     if failed and len(arguments.paths) > 1 and os.path.exists(together):
         print(f'Names with spaces need quotes: "{together}"', file=sys.stderr)
+    elif failed and videos and not arguments.output and (
+        arguments.paths[-1].suffix.lower() == ".mp3" or os.path.isdir(arguments.paths[-1])
+    ):
+        print(
+            "The MP3 gets the name of the video. To choose its folder, add -o FOLDER",
+            file=sys.stderr,
+        )
 
     ending = f".track{arguments.track}.mp3" if arguments.track else ".mp3"
     for number, video in enumerate(videos, 1):

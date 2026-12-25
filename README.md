@@ -65,7 +65,8 @@ If a video has several audio tracks, the tool saves one and lists them all.
 
 For scripts: the exit code is 0 if everything was saved or skipped, 1 if
 something failed, 2 for a wrong command, 3 if everything was saved but a video
-may be damaged and its MP3 cut short, and 130 if it was stopped.
+may be damaged and its MP3 cut short, and 130 if it was stopped. Not all damage
+is noticed, so listen to an MP3 before you delete its video.
 
 ## Requirements
 
