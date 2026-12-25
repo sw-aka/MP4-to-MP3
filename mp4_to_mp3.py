@@ -25,6 +25,13 @@ QUALITY = {
     "high": ["-q:a", "0"],  # LAME's best variable rate
 }
 
+# Phones store where a video was recorded. Setting these tags to nothing keeps
+# the place out of the MP3, which people may share. Upper and lower case match.
+PRIVATE_TAGS = [
+    "location", "location-eng", "recording_location",
+    "com.apple.quicktime.location.ISO6709", "com.apple.quicktime.location.name",
+]
+
 DESCRIPTION = """\
 Save the sound of a video as an MP3. Your videos are never changed.
 
@@ -168,6 +175,8 @@ def run_ffmpeg(ffmpeg, video, output, options, progress):
     # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4" as
     # options or protocols.
     command += ["-format_whitelist", INPUT_FORMATS, "-i", f"file:{video}"]
+    for tag in PRIVATE_TAGS:
+        command += ["-metadata", f"{tag}="]
     command += [*options, "-vn", f"file:{output}"]
     with subprocess.Popen(
         command,
