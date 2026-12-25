@@ -95,8 +95,8 @@ def find_videos(path):
         )
         if not videos:
             raise ConversionError(
-                "no MP4, M4V, MOV, MKV, WebM or AVI videos in this folder "
-                "(subfolders are not searched)"
+                "no videos in this folder. Only MP4, M4V, MOV, MKV, WebM and AVI "
+                "are found, and subfolders are not searched"
             )
         return videos
     if path.exists():
@@ -319,7 +319,10 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
                 readable = " that can be read" if report.tracks else ""
                 raise ConversionError(f"this video has no audio track{readable}")
             if track and track not in choices:
-                raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
+                problem = f"there is no track {track}"
+                if track <= len(report.tracks):
+                    problem = f"ffmpeg cannot read track {track}"
+                raise ConversionError(f"{problem}, only {list_tracks(report)}")
             raise ConversionError(f"ffmpeg could not convert it ({report.error or 'it stopped unexpectedly'})")
         # ffmpeg 6.0 and older report success when the disk is full at the very end
         if re.match("Error (writing trailer|closing file)", report.error or ""):
