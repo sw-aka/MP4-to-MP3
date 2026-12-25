@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +72,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser(
         prog="mp4-to-mp3",
         description="Extract the audio from MP4 videos and save it as MP3.",
-        epilog=f"With no paths, every video in {INPUT_DIRECTORY} is converted "
+        epilog=f"With no paths and no -o, every video in {INPUT_DIRECTORY} is converted "
         f"into {OUTPUT_DIRECTORY}, replacing MP3s from earlier runs.",
     )
     parser.add_argument(
@@ -140,6 +141,11 @@ def main():
     # Never crash on a file name the terminal cannot display
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="backslashreplace")
+    # Closing the terminal or stopping the program cleans up like Ctrl-C does
+    for name in ("SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)  # Windows has no SIGHUP
+        if number and signal.getsignal(number) == signal.SIG_DFL:
+            signal.signal(number, signal.default_int_handler)
     try:
         sys.exit(run())
     except KeyboardInterrupt:
