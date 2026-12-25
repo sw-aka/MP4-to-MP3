@@ -33,7 +33,9 @@ mp4-to-mp3 Videos -o Music         # save the MP3s in another folder
 - An MP3 that already exists is skipped. Add `--force` to replace it.
 - From a folder, `.mp4`, `.m4v` and `.mov` files are converted. Subfolders are not searched.
 - If one file fails, for example because it has no audio track, the others are still converted.
-- Most stereo MP3s are saved at 128 kbps. Mono and low-quality audio uses less. Your videos are never changed.
+- Most stereo MP3s are saved at 128 kbps. Mono and low-quality audio uses less.
+- If a video has several audio tracks, for example two languages, only one is saved.
+- Your videos are never changed.
 
 ## Requirements
 
@@ -52,9 +54,15 @@ Linux, install ffmpeg yourself and it will be used instead.
 ```bash
 git clone https://github.com/sw-aka/MP4-to-MP3.git
 cd MP4-to-MP3
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 python main.py
 ```
+
+On Windows, use `py -m venv .venv` and `.venv\Scripts\activate` instead. The
+virtual environment is needed because some systems, such as Homebrew's Python,
+refuse a plain `pip install`.
 
 With no arguments, this converts every video in `INPUT_VIDEOS` and saves the
 MP3s in `OUTPUT_AUDIO`, replacing any from an earlier run.
@@ -70,8 +78,9 @@ With pipx, use `pipx upgrade` and `pipx uninstall`.
 
 ## Licence
 
-[MIT](LICENSE). ffmpeg and imageio-ffmpeg are separate downloads with their own
-licences.
+This tool is licensed under [MIT](LICENSE). It downloads two things with their
+own licences: imageio-ffmpeg (BSD 2-Clause) and the ffmpeg program inside it
+(GPL).
 
-The example files are a clip from [Big Buck Bunny](https://peach.blender.org),
+The example video is a clip from [Big Buck Bunny](https://peach.blender.org),
 © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
