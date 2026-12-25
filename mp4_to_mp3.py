@@ -1,9 +1,9 @@
 """Save the sound of a video as an MP3."""
 
 import argparse
+import fnmatch
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -65,7 +65,12 @@ def find_videos(path):
     if path.exists():
         return [path]
     if "*" in path.name:  # Windows does not expand *.mp4 itself
-        if videos := sorted(path.parent.glob(path.name)):
+        videos = sorted(
+            entry
+            for entry in path.parent.iterdir()
+            if fnmatch.fnmatch(entry.name, path.name) and entry.is_file()
+        )
+        if videos:
             return videos
     if '"' in str(path) and "\\" in str(path):
         # Windows reads "C:\My Videos\" as if the last quote were in the name
@@ -86,11 +91,19 @@ class LiveLine:
         self.enabled = sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
         self.text = ""
 
+    def width(self):
+        try:
+            return os.get_terminal_size(sys.stderr.fileno()).columns or 80
+        except OSError:
+            return 80
+
     def show(self, before, name, after=""):
         if not self.enabled:
             return
+        # Line breaks and control codes in a name would spoil the line
+        name = "".join(char if char.isprintable() else "?" for char in name)
         # Some characters are two columns wide, so halve the room for the name
-        room = shutil.get_terminal_size().columns - len(before) - len(after) - 5
+        room = self.width() - len(before) - len(after) - 5
         if 2 * len(name) > room:
             name = name[: max(room // 2, 0)] + "..."
         text = before + name + after
@@ -101,7 +114,7 @@ class LiveLine:
 
     def clear(self):
         if self.text:
-            blank = " " * (shutil.get_terminal_size().columns - 1)
+            blank = " " * (self.width() - 1)
             print(f"\r{blank}\r", end="", file=sys.stderr, flush=True)
             self.text = ""
 
@@ -112,26 +125,26 @@ class Report:
     def __init__(self):
         self.opened = False
         self.duration = 0
-        self.tracks = []  # (stream number, language) of each audio track
+        self.tracks = {}  # language of each audio track, by stream number
         self.used = None  # stream number of the saved track
         self.error = None
 
     def read(self, line):
         """Take in one line. Return how much is done in percent, if it says so."""
-        if found := re.match(r"out_time_us=(\d+)", line):
+        if found := re.match(r"out_time_us=(\d{1,18})$", line):
             if self.duration:
                 return min(int(found[1]) / 10_000 / self.duration, 100)
         elif line.startswith("[info] Input #0"):
             self.opened = True
-        elif found := re.match(r"\[info\]   Duration: (\d+):(\d+):([\d.]+)", line):
+        elif found := re.match(r"\[info\]   Duration: (\d{1,9}):(\d\d):(\d\d\.\d{1,6}),", line):
             self.duration = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3])
-        elif found := re.match(r"\[info\]   Stream #0:(\d+) -> ", line):
-            self.used = found[1]
+        elif found := re.match(r"\[info\]   Stream #0:(\d{1,9}) -> ", line):
+            self.used = int(found[1])
         elif found := re.match(
-            r"\[info\]   Stream #0:(\d+)(?:\[\w+\])?(?:\((\w+)\))?: Audio: ", line
+            r"\[info\]   Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?: Audio: ", line
         ):
             if self.used is None:  # later ones describe the MP3
-                self.tracks.append((found[1], found[2]))
+                self.tracks[int(found[1])] = found[2]
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
             self.error = found[1]
         return None
@@ -175,16 +188,15 @@ def convert(ffmpeg, video, output, track, quality, progress):
     # Write to a temporary file so that a failed or interrupted conversion
     # never leaves a broken MP3 or damages an existing one.
     partial = output.with_name(f".mp4-to-mp3-{os.getpid()}.mp3")
-    try:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        partial.touch()
-    except OSError as error:
-        raise ConversionError(
-            f"cannot write to the folder {output.parent} ({error.strerror})"
-        ) from error
-
     options = ["-map", f"0:a:{track - 1}"] if track else []
     try:
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            partial.touch()
+        except OSError as error:
+            raise ConversionError(
+                f"cannot write to the folder {output.parent} ({error.strerror})"
+            ) from error
         worked, report = run_ffmpeg(
             ffmpeg, video, partial, options + QUALITY[quality], progress
         )
@@ -203,7 +215,7 @@ def convert(ffmpeg, video, output, track, quality, progress):
             os.replace(partial, output)
         except PermissionError as error:  # Windows, while a player has it open
             raise ConversionError(
-                f"cannot replace {output}. Close any program that is using it"
+                f"cannot replace {output}. It may be open in another program"
             ) from error
     finally:
         try:
@@ -217,7 +229,7 @@ def list_tracks(report):
     """Describe the audio tracks, for example "2 audio tracks: 1 (eng), 2 (fra)"."""
     names = [
         f"{number} ({language})" if language and language != "und" else str(number)
-        for number, (_, language) in enumerate(report.tracks, 1)
+        for number, (_, language) in enumerate(sorted(report.tracks.items()), 1)
     ]
     return f"{len(names)} audio track{'s' * (len(names) > 1)}: {', '.join(names)}"
 
@@ -225,14 +237,10 @@ def list_tracks(report):
 def print_notes(video, report, track):
     if report.error:
         print(f"Warning: {video} may be damaged: {report.error}", file=sys.stderr)
-    if len(report.tracks) > 1 and not track:
-        saved = [
-            f" Saved track {number}."
-            for number, (stream, _) in enumerate(report.tracks, 1)
-            if stream == report.used
-        ]
+    if len(report.tracks) > 1 and report.used in report.tracks and not track:
+        saved = sorted(report.tracks).index(report.used) + 1
         print(
-            f"Note: {video} has {list_tracks(report)}.{''.join(saved)} "
+            f"Note: {video} has {list_tracks(report)}. Saved track {saved}. "
             "To choose another, add --track NUMBER",
             file=sys.stderr,
         )
@@ -316,8 +324,8 @@ def run():
             fail(path, error)
         except OSError as error:
             fail(path, f"cannot open it ({error.strerror})")
-    together = Path(" ".join(map(str, arguments.paths)))
-    if failed and len(arguments.paths) > 1 and together.exists():
+    together = " ".join(map(str, arguments.paths))
+    if failed and len(arguments.paths) > 1 and os.path.exists(together):
         print(f'Names with spaces need quotes: "{together}"', file=sys.stderr)
 
     ending = f".track{arguments.track}.mp3" if arguments.track else ".mp3"
@@ -347,6 +355,8 @@ def run():
         except ConversionError as error:
             fail(video, error)
             continue
+        except BrokenPipeError:
+            raise
         except OSError as error:
             fail(video, error.strerror or error)
             continue
