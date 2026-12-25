@@ -48,10 +48,12 @@ def convert(ffmpeg, video, output):
     partial = output.with_name(f".mp4-to-mp3-{os.getpid()}.mp3")
     try:
         result = subprocess.run(
+            # "-f mov" accepts only MP4, M4V and MOV content. Otherwise a
+            # playlist named .mp4 could make ffmpeg read other local files.
             # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4"
             # as options or protocols.
             [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-            + ["-i", f"file:{video}", "-vn", f"file:{partial}"],
+            + ["-f", "mov", "-i", f"file:{video}", "-vn", f"file:{partial}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             encoding="utf-8",
@@ -73,7 +75,8 @@ def parse_arguments():
         prog="mp4-to-mp3",
         description="Extract the audio from MP4 videos and save it as MP3.",
         epilog=f"With no paths and no -o, every video in {INPUT_DIRECTORY} is converted "
-        f"into {OUTPUT_DIRECTORY}, replacing MP3s from earlier runs.",
+        f"into {OUTPUT_DIRECTORY}, replacing MP3s from earlier runs. "
+        "If a name starts with a dash, write ./ before it: ./-name.mp4",
     )
     parser.add_argument(
         "paths", nargs="*", type=Path, metavar="PATH", help="a video or a folder of videos"
