@@ -88,7 +88,7 @@ class LiveLine:
     """One line on the terminal that is redrawn. Silent when piped."""
 
     def __init__(self):
-        self.enabled = sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
+        self.enabled = bool(sys.stderr) and sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
         self.text = ""
 
     def width(self):
@@ -247,7 +247,7 @@ def print_notes(video, report, track):
 
 
 def track_number(text):
-    if not text.isdecimal() or int(text) < 1:
+    if not re.fullmatch("[1-9][0-9]{0,2}", text):
         raise argparse.ArgumentTypeError(f"{text} is not a track number like 1 or 2")
     return int(text)
 
@@ -281,13 +281,14 @@ def parse_arguments():
     arguments = parser.parse_args()
 
     output = arguments.output
-    if output and not output.is_dir():
-        if output.exists():
+    # os.path, unlike Path, does not raise for a folder that may not be opened
+    if output and not os.path.isdir(output):
+        if os.path.exists(output):
             parser.error(f"-o needs a folder, and {output} is a file")
         if output.suffix.lower() == ".mp3":
             parser.error(f"-o needs a folder, not a file name: {output}")
     if not arguments.paths:
-        if not INPUT_DIRECTORY.is_dir():
+        if not os.path.isdir(INPUT_DIRECTORY):
             parser.error('give a video or a folder, for example: mp4-to-mp3 "My holiday.mp4"')
         arguments.paths = [INPUT_DIRECTORY]
         if output is None:
@@ -377,7 +378,8 @@ def run():
 def main():
     # Never crash on a file name the terminal cannot display
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(errors="backslashreplace")
+        if stream:  # None if the caller closed it
+            stream.reconfigure(errors="backslashreplace")
     # Closing the terminal or stopping the program cleans up like Ctrl-C does
     for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, name, None)  # not every system has them all
@@ -388,7 +390,9 @@ def main():
     except KeyboardInterrupt:
         sys.exit(130)
     except BrokenPipeError:  # for example: mp4-to-mp3 Videos | head
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, 1)
+        os.dup2(nowhere, 2)
         sys.exit(1)
 
 

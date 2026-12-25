@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mp4-to-mp3"
 version = "1.0.0"
-description = "Extract the audio from MP4 videos and save it as MP3"
+description = "Save the sound of a video as an MP3"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
