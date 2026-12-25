@@ -195,7 +195,11 @@ def move(partial, output, force):
         raise
     except OSError:  # a disk without hard links, such as exFAT
         open(output, "x").close()
-        os.replace(partial, output)
+        try:
+            os.replace(partial, output)
+        except BaseException:
+            os.unlink(output)  # the empty file made above
+            raise
 
 
 def convert(ffmpeg, video, output, track, quality, force, progress):
@@ -236,7 +240,7 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             move(partial, output, force)
         except FileExistsError as error:
             raise ConversionError(
-                f"another program made {output} in the meantime (--force replaces it)"
+                f"{output} already exists (--force replaces it)"
             ) from error
         except PermissionError as error:  # Windows, while a player has it open
             raise ConversionError(
@@ -415,10 +419,12 @@ def main():
         sys.exit(run())
     except KeyboardInterrupt:
         sys.exit(130)
-    except BrokenPipeError:  # for example: mp4-to-mp3 Videos | head
+    except OSError as error:  # the messages cannot be written any more
         nowhere = os.open(os.devnull, os.O_WRONLY)
         os.dup2(nowhere, 1)
-        os.dup2(nowhere, 2)
+        if not isinstance(error, BrokenPipeError):
+            sys.exit(f"Stopped: {error.strerror}")
+        os.dup2(nowhere, 2)  # for example: mp4-to-mp3 Videos | head
         sys.exit(1)
 
 
