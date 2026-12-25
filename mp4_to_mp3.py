@@ -253,13 +253,14 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         raise ConversionError(f"cannot read it ({error.strerror})") from error
 
     # Write to a temporary file so that a failed or interrupted conversion
-    # never leaves a broken MP3 or damages an existing one.
-    partial = output.with_name(f".mp4-to-mp3-{os.getpid()}.mp3")
+    # never leaves a broken MP3 or damages an existing one. A new name each
+    # time: a leftover that could not be deleted may be a second name of an MP3.
+    partial = output.with_name(f".mp4-to-mp3-{os.urandom(4).hex()}.mp3")
     options = ["-map", f"0:a:{track - 1}"] if track else []
     try:
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
-            partial.touch()
+            partial.touch(exist_ok=False)
         except OSError as error:
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
