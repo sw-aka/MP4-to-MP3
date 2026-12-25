@@ -48,12 +48,39 @@ With no PATH and no -o, every video in {INPUT_DIRECTORY} is converted into
 If a name starts with a dash, write ./ before it: ./-name.mp4
 
 Exit codes: 0 all saved or skipped, 1 something failed, 2 wrong command,
-130 stopped.
+3 all saved, but a video may be damaged and its MP3 cut short, 130 stopped.
 """
 
 
 class ConversionError(Exception):
     """A problem with one file, worded for the user."""
+
+
+class Stop:
+    """Ends the program on Ctrl-C and similar signals, by KeyboardInterrupt."""
+
+    held = False
+    waiting = False
+
+    def signal(self, number, frame):
+        if self.held:
+            self.waiting = True
+        else:
+            self.held = True  # let the clean-up finish if more signals follow
+            raise KeyboardInterrupt
+
+    def release(self):
+        self.held = self.waiting
+        if self.waiting:
+            raise KeyboardInterrupt
+
+
+stop = Stop()
+
+
+def stray_quote(path):
+    """Whether Windows took the last quote of "C:\\My Videos\\" as part of the name."""
+    return '"' in str(path) and (os.name == "nt" or "\\" in str(path))
 
 
 def find_videos(path):
@@ -67,28 +94,35 @@ def find_videos(path):
             and entry.is_file()
         )
         if not videos:
-            raise ConversionError("no videos in this folder (subfolders are not searched)")
+            raise ConversionError(
+                "no MP4, M4V, MOV, MKV, WebM or AVI videos in this folder "
+                "(subfolders are not searched)"
+            )
         return videos
     if path.exists():
         return [path]
     if "*" in path.name:  # Windows does not expand *.mp4 itself
+        pattern = path.name.replace("[", "[[]")  # only * and ? are special
         videos = sorted(
             entry
             for entry in path.parent.iterdir()
-            if fnmatch.fnmatch(entry.name, path.name) and entry.is_file()
+            if fnmatch.fnmatch(entry.name, pattern) and entry.is_file()
         )
         if videos:
             return videos
-    if '"' in str(path) and "\\" in str(path):
-        # Windows reads "C:\My Videos\" as if the last quote were in the name
+    if stray_quote(path):
         raise ConversionError("not found. Remove the backslash before the closing quote")
+    if re.match("https?:", str(path)):
+        raise ConversionError("this is a web address. Download the video first")
     raise ConversionError("file not found")
 
 
-def same_file(one, other):
-    if one.stat().st_ino == 0:  # some Windows network drives number no files
-        return one.resolve() == other.resolve()
-    return one.samefile(other)
+def identity(path):
+    """The same for every path to one file: a.mp3 and A.mp3 can be one file."""
+    info = path.stat()
+    if info.st_ino == 0:  # some Windows network drives number no files
+        return path.resolve()
+    return info.st_dev, info.st_ino
 
 
 def columns(text):
@@ -140,9 +174,18 @@ class Report:
         self.opened = False
         self.duration = 0
         self.tracks = {}  # language of each audio track, by stream number
+        self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
         self.error = None
+
+    def choices(self):
+        """Return the language of each track that can be saved, by track number."""
+        return {
+            number: language
+            for number, (stream, language) in enumerate(sorted(self.tracks.items()), 1)
+            if stream not in self.unreadable
+        }
 
     def read(self, line):
         """Take in one line. Return how much is done in percent, if it says so."""
@@ -156,14 +199,21 @@ class Report:
         elif found := re.match(r"\[info\]   Stream #0:(\d{1,9}) -> ", line):
             self.used = int(found[1])
         elif found := re.match(
-            r"\[info\]   Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?: Audio: ", line
+            # Four spaces: ffmpeg 4.3 and older, and tracks 9.0 lists as a group
+            r"\[info\]   (?:  )?Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?"
+            r": Audio: (none|apple_apac)?",
+            line,
         ):
             if self.used is None:  # later ones describe the MP3
                 self.tracks[int(found[1])] = found[2]
+                if found[3]:
+                    self.unreadable.add(int(found[1]))
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
-            self.error = found[1]
+            # The last line is often only "Error opening output files"
+            if not (self.error and found[1].startswith("Error opening output")):
+                self.error = found[1]
         return None
 
 
@@ -178,14 +228,23 @@ def run_ffmpeg(ffmpeg, video, output, options, progress):
     for tag in PRIVATE_TAGS:
         command += ["-metadata", f"{tag}="]
     command += [*options, "-vn", f"file:{output}"]
-    with subprocess.Popen(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-    ) as process:
+    # Stopping while ffmpeg starts would leave it running, so wait for it
+    stop.held = True
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "AV_LOG_FORCE_NOCOLOR": "1"},
+        )
+    except BaseException:
+        stop.release()
+        raise
+    with process:
         try:
+            stop.release()
             for line in process.stderr:
                 percent = report.read(line.rstrip())
                 if percent is not None:
@@ -223,13 +282,14 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         raise ConversionError(f"cannot read it ({error.strerror})") from error
 
     # Write to a temporary file so that a failed or interrupted conversion
-    # never leaves a broken MP3 or damages an existing one.
-    partial = output.with_name(f".mp4-to-mp3-{os.getpid()}.mp3")
+    # never leaves a broken MP3 or damages an existing one. A new name each
+    # time: a leftover that could not be deleted may be a second name of an MP3.
+    partial = output.with_name(f".mp4-to-mp3-{os.urandom(4).hex()}.mp3")
     options = ["-map", f"0:a:{track - 1}"] if track else []
     try:
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
-            partial.touch()
+            partial.touch(exist_ok=False)
         except OSError as error:
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
@@ -237,18 +297,34 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         worked, report = run_ffmpeg(
             ffmpeg, video, partial, options + QUALITY[quality], progress
         )
+        choices = report.choices()
+        if not worked and not track and choices and report.unreadable:
+            # iPhones can put a spatial track that ffmpeg cannot read first
+            worked, report = run_ffmpeg(
+                ffmpeg, video, partial,
+                ["-map", f"0:a:{min(choices) - 1}"] + QUALITY[quality], progress,
+            )
         if not worked:
+            if not report.opened and not report.error:
+                raise ConversionError(
+                    "ffmpeg stopped before it read the video. If you installed "
+                    "ffmpeg yourself, it may be older than version 4"
+                )
             if not report.opened:
                 raise ConversionError(
-                    "this is not a video that can be read. It may be damaged, "
-                    "only partly downloaded, or another type of file"
+                    "this file cannot be read as a video. It may be damaged, "
+                    "only partly downloaded, or of a type this tool does not support"
                 )
-            if not report.tracks:
-                raise ConversionError("this video has no audio track")
-            if track and track > len(report.tracks):
+            if not choices:
+                readable = " that can be read" if report.tracks else ""
+                raise ConversionError(f"this video has no audio track{readable}")
+            if track and track not in choices:
                 raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
             raise ConversionError(f"ffmpeg could not convert it ({report.error or 'it stopped unexpectedly'})")
-        if report.silent:
+        # ffmpeg 6.0 and older report success when the disk is full at the very end
+        if re.match("Error (writing trailer|closing file)", report.error or ""):
+            raise ConversionError(f"ffmpeg could not save the MP3 ({report.error})")
+        if report.silent or partial.stat().st_size == 0:
             raise ConversionError(
                 "no sound could be read. The video may be damaged or only partly downloaded"
             )
@@ -260,7 +336,7 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             ) from error
         except PermissionError as error:  # Windows, while a player has it open
             raise ConversionError(
-                f"cannot replace {output}. It may be open in another program"
+                f"cannot replace {output}. It may be locked, or open in another program"
             ) from error
     finally:
         try:
@@ -274,7 +350,7 @@ def list_tracks(report):
     """Describe the audio tracks, for example "2 audio tracks: 1 (eng), 2 (fra)"."""
     names = [
         f"{number} ({language})" if language and language != "und" else str(number)
-        for number, (_, language) in enumerate(sorted(report.tracks.items()), 1)
+        for number, language in report.choices().items()
     ]
     return f"{len(names)} audio track{'s' * (len(names) > 1)}: {', '.join(names)}"
 
@@ -282,7 +358,7 @@ def list_tracks(report):
 def print_notes(video, report, track):
     if report.error:
         print(f"Warning: {video} may be damaged: {report.error}", file=sys.stderr)
-    if len(report.tracks) > 1 and report.used in report.tracks and not track:
+    if len(report.choices()) > 1 and report.used in report.tracks and not track:
         saved = sorted(report.tracks).index(report.used) + 1
         print(
             f"Note: {video} has {list_tracks(report)}. Saved track {saved}. "
@@ -328,6 +404,8 @@ def parse_arguments():
     output = arguments.output
     # os.path, unlike Path, does not raise for a folder that may not be opened
     if output and not os.path.isdir(output):
+        if stray_quote(output):
+            parser.error("-o: remove the backslash before the closing quote")
         if os.path.exists(output):
             parser.error(f"-o needs a folder, and {output} is a file")
         if output.suffix.lower() == ".mp3":
@@ -353,8 +431,8 @@ def run():
         sys.exit("No bundled ffmpeg for this system. Install ffmpeg and try again.")
 
     live = LiveLine()
-    failed = skipped = 0
-    written = []
+    saved = failed = skipped = damaged = 0
+    written = set()  # path and identity of every MP3 made in this run
 
     def fail(path, error):
         nonlocal failed
@@ -379,14 +457,14 @@ def run():
         output = (arguments.output or video.parent) / f"{video.stem}{ending}"
         before = f"Converting {number} of {len(videos)}: " if len(videos) > 1 else "Converting "
         try:
-            if output.exists():
-                # samefile, because a.mp3 and A.mp3 can be one file
-                if any(same_file(output, other) for other in written):
+            # os.path, unlike Path, does not raise for a folder that may not be opened
+            if os.path.exists(output):
+                if output in written or identity(output) in written:
                     raise ConversionError(
                         f"{output} was already made in this run. Rename this "
                         "video, or save it in another folder with -o"
                     )
-                if same_file(output, video):
+                if identity(output) == identity(video):
                     raise ConversionError("this is already an MP3")
                 if not arguments.force:
                     skipped += 1
@@ -399,6 +477,7 @@ def run():
                 arguments.track, arguments.quality, arguments.force,
                 lambda percent: live.show(before, video.name, f"  {percent:.0f}%"),
             )
+            written |= {output, identity(output)}
         except ConversionError as error:
             fail(video, error)
             continue
@@ -409,16 +488,14 @@ def run():
             continue
         finally:
             live.clear()
-        written.append(output)
+        saved += 1
+        damaged += bool(report.error)
         print(f"Saved: {output}", flush=True)
         print_notes(video, report, arguments.track)
 
     if len(videos) > 1:
-        print(
-            f"Done: {len(written)} saved, {skipped} skipped, {failed} failed",
-            file=sys.stderr,
-        )
-    return 1 if failed else 0
+        print(f"Done: {saved} saved, {skipped} skipped, {failed} failed", file=sys.stderr)
+    return 1 if failed else 3 if damaged else 0
 
 
 def main():
@@ -427,10 +504,10 @@ def main():
         if stream:  # None if the caller closed it
             stream.reconfigure(errors="backslashreplace")
     # Closing the terminal or stopping the program cleans up like Ctrl-C does
-    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+    for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, name, None)  # not every system has them all
-        if number and signal.getsignal(number) == signal.SIG_DFL:
-            signal.signal(number, signal.default_int_handler)
+        if number and signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):
+            signal.signal(number, stop.signal)
     try:
         sys.exit(run())
     except KeyboardInterrupt:
