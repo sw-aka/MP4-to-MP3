@@ -184,7 +184,21 @@ def run_ffmpeg(ffmpeg, video, output, options, progress):
     return process.returncode == 0, report
 
 
-def convert(ffmpeg, video, output, track, quality, progress):
+def move(partial, output, force):
+    """Give the finished MP3 its name. Without force, never replace a file."""
+    if force:
+        os.replace(partial, output)
+        return
+    try:
+        os.link(partial, output)  # fails if output exists, in one step
+    except FileExistsError:
+        raise
+    except OSError:  # a disk without hard links, such as exFAT
+        open(output, "x").close()
+        os.replace(partial, output)
+
+
+def convert(ffmpeg, video, output, track, quality, force, progress):
     """Write the sound of video to output. Return a Report."""
     try:
         with open(video, "rb"):
@@ -219,7 +233,11 @@ def convert(ffmpeg, video, output, track, quality, progress):
                 raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
             raise ConversionError(report.error or "ffmpeg failed")
         try:
-            os.replace(partial, output)
+            move(partial, output, force)
+        except FileExistsError as error:
+            raise ConversionError(
+                f"another program made {output} in the meantime (--force replaces it)"
+            ) from error
         except PermissionError as error:  # Windows, while a player has it open
             raise ConversionError(
                 f"cannot replace {output}. It may be open in another program"
@@ -357,7 +375,8 @@ def run():
                     continue
             live.show(before, video.name)
             report = convert(
-                ffmpeg, video, output, arguments.track, arguments.quality,
+                ffmpeg, video, output,
+                arguments.track, arguments.quality, arguments.force,
                 lambda percent: live.show(before, video.name, f"  {percent:.0f}%"),
             )
         except ConversionError as error:
