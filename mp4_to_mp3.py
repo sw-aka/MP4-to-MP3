@@ -56,6 +56,28 @@ class ConversionError(Exception):
     """A problem with one file, worded for the user."""
 
 
+class Stop:
+    """Ends the program on Ctrl-C and similar signals, by KeyboardInterrupt."""
+
+    held = False
+    waiting = False
+
+    def signal(self, number, frame):
+        if self.held:
+            self.waiting = True
+        else:
+            self.held = True  # let the clean-up finish if more signals follow
+            raise KeyboardInterrupt
+
+    def release(self):
+        self.held = self.waiting
+        if self.waiting:
+            raise KeyboardInterrupt
+
+
+stop = Stop()
+
+
 def find_videos(path):
     """Return the videos in a folder, or the file itself."""
     if path.is_dir():
@@ -178,14 +200,22 @@ def run_ffmpeg(ffmpeg, video, output, options, progress):
     for tag in PRIVATE_TAGS:
         command += ["-metadata", f"{tag}="]
     command += [*options, "-vn", f"file:{output}"]
-    with subprocess.Popen(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-    ) as process:
+    # Stopping while ffmpeg starts would leave it running, so wait for it
+    stop.held = True
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except BaseException:
+        stop.release()
+        raise
+    with process:
         try:
+            stop.release()
             for line in process.stderr:
                 percent = report.read(line.rstrip())
                 if percent is not None:
@@ -427,10 +457,10 @@ def main():
         if stream:  # None if the caller closed it
             stream.reconfigure(errors="backslashreplace")
     # Closing the terminal or stopping the program cleans up like Ctrl-C does
-    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+    for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, name, None)  # not every system has them all
-        if number and signal.getsignal(number) == signal.SIG_DFL:
-            signal.signal(number, signal.default_int_handler)
+        if number and signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):
+            signal.signal(number, stop.signal)
     try:
         sys.exit(run())
     except KeyboardInterrupt:
