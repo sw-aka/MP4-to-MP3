@@ -134,6 +134,7 @@ class Report:
         self.duration = 0
         self.tracks = {}  # language of each audio track, by stream number
         self.used = None  # stream number of the saved track
+        self.silent = False  # nothing was written to the MP3
         self.error = None
 
     def read(self, line):
@@ -152,6 +153,8 @@ class Report:
         ):
             if self.used is None:  # later ones describe the MP3
                 self.tracks[int(found[1])] = found[2]
+        elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
+            self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
             self.error = found[1]
         return None
@@ -235,7 +238,11 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
                 raise ConversionError("this video has no audio track")
             if track and track > len(report.tracks):
                 raise ConversionError(f"there is no track {track}, only {list_tracks(report)}")
-            raise ConversionError(report.error or "ffmpeg failed")
+            raise ConversionError(f"ffmpeg could not convert it ({report.error})")
+        if report.silent:
+            raise ConversionError(
+                "no sound could be read. The video may be damaged or only partly downloaded"
+            )
         try:
             move(partial, output, force)
         except FileExistsError as error:
