@@ -454,16 +454,18 @@ def run():
 
     videos = []
     for path in arguments.paths:
+        before = failed
         try:
             videos += find_videos(path)
         except ConversionError as error:
             fail(path, error)
         except OSError as error:
             fail(path, f"cannot open it ({error.strerror})")
+        last_failed = failed > before
     together = " ".join(map(str, arguments.paths))
     if failed and len(arguments.paths) > 1 and os.path.exists(together):
         print(f'Names with spaces need quotes: "{together}"', file=sys.stderr)
-    elif failed and videos and not arguments.output and (
+    elif last_failed and videos and not arguments.output and (
         arguments.paths[-1].suffix.lower() == ".mp3" or os.path.isdir(arguments.paths[-1])
     ):
         print(
