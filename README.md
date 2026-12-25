@@ -3,7 +3,7 @@
 Save the sound of a video as an MP3, from the command line.
 Everything runs on your computer: your files are not uploaded anywhere.
 
-![Terminal: converting one video, then a folder of three videos into a Music folder](docs/demo.gif)
+![Terminal: converting one video with a live percentage, then a folder of three videos into a Music folder](docs/demo.gif)
 
 ## Install
 
