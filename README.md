@@ -15,6 +15,9 @@ uv tool install git+https://github.com/sw-aka/MP4-to-MP3
 
 Or with [pipx](https://pipx.pypa.io/): `pipx install git+https://github.com/sw-aka/MP4-to-MP3`
 
+If your terminal then says that it cannot find `mp4-to-mp3`, run
+`uv tool update-shell` or `pipx ensurepath`, and open a new terminal window.
+
 To convert one file without installing anything permanently:
 
 ```bash
