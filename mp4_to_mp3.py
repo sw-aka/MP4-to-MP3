@@ -225,6 +225,7 @@ class Report:
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
+        self.written = 0  # seconds of sound in the MP3
         self.surround = set()  # those with more than two channels, as decimal numbers
         self.turned_surround = False  # the sound got more channels on the way, as in TV recordings
         self.error = None
@@ -241,8 +242,9 @@ class Report:
         """Take in one line. Return how much is done in percent, if it says so."""
         # Both are microseconds. ffmpeg 4.0 has only the wrongly named one.
         if found := re.match(r"out_time_[mu]s=(\d{1,18})$", line):
+            self.written = int(found[1]) / 1_000_000
             if self.duration:
-                return min(int(found[1]) / 10_000 / self.duration, 100)
+                return min(self.written * 100 / self.duration, 100)
         elif line.startswith("[info] Input #0"):
             self.opened = True
         elif line.startswith("[info] Input #1"):
@@ -528,12 +530,13 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in (text or b"") else 0
         options += QUALITY[quality]
         surround = set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround
-        if surround:
-            options += LIMITER
+        limited = options + LIMITER
         tags = safe_tags(text or b"", start)
-        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
-        if worked and report.turned_surround and not surround:
-            worked, report = run_ffmpeg(ffmpeg, video, partial, options + LIMITER, progress, tags)
+        worked, report = run_ffmpeg(ffmpeg, video, partial, limited if surround else options, progress, tags)
+        if worked and surround and report.written < 0.2:  # is there only the added silence?
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
+        elif worked and report.turned_surround and not surround:
+            worked, report = run_ffmpeg(ffmpeg, video, partial, limited, progress, tags)
         holding = stop.held = True  # from here on, finish before stopping
         choices = report.choices()
         if not worked:
