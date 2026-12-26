@@ -204,9 +204,9 @@ class Report:
 
     def __init__(self):
         self.opened = False
-        self.duration = 0  # as the file says, which can be wrong
+        self.duration = 0
         self.tags_next = False  # the second input, see run_ffmpeg, has a duration too
-        self.done = 0  # seconds of sound written
+        self.start = None  # second at which the sound starts, see sound_start
         self.tracks = {}  # language of each audio track, by stream number
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
@@ -226,9 +226,8 @@ class Report:
         """Take in one line. Return how much is done in percent, if it says so."""
         # Both are microseconds. ffmpeg 4.0 has only the wrongly named one.
         if found := re.match(r"out_time_[mu]s=(\d{1,18})$", line):
-            self.done = int(found[1]) / 1_000_000
             if self.duration:
-                return min(self.done * 100 / self.duration, 100)
+                return min(int(found[1]) / 10_000 / self.duration, 100)
         elif line.startswith("[info] Input #0"):
             self.opened = True
         elif line.startswith("[info] Input #1"):
@@ -250,6 +249,8 @@ class Report:
                     self.unreadable.add(int(found[1]))
                 elif found[4] not in (None, "mono", "stereo", "1 channels", "2 channels"):
                     self.surround.add(int(found[1]))
+        elif found := re.match(r"\[Parsed_ashowinfo_0 @ \w+\] \[info\] n:0 .*?pts_time:([\d.]+)", line):
+            self.start = float(found[1])
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
@@ -259,8 +260,12 @@ class Report:
         return None
 
 
-def safe_tags(text):
-    """Keep only the safe tags of a text in ffmpeg's "ffmetadata" format."""
+def safe_tags(text, start=0):
+    """Keep only the safe tags of a text in ffmpeg's "ffmetadata" format.
+
+    start is the second at which the sound starts. The MP3 begins there, so
+    chapters move forward by it.
+    """
     sections = [(b";FFMETADATA1", {})]
     # A backslash joins the next character to the line, even a line break
     for line in re.findall(rb"(?:\\.|[^\\\n])+", text, re.DOTALL):
@@ -276,14 +281,25 @@ def safe_tags(text):
         safe = CHAPTER_TAGS if header == b"[CHAPTER]" else SAFE_TAGS
         if plain not in safe or PLACE.search(value):
             continue
-        if name == plain:
+        if plain == "date":
+            value = re.sub(rb"(\d)T\d\d.*", rb"\1", value, flags=re.DOTALL)  # not the time of day
+        # ffmpeg writes this line break unmarked, but stops reading at it
+        value = re.sub(rb"\r(\\\n)?", rb"\\\n", value)
+        if name == plain and header != b"[CHAPTER]":
             tags[plain] = value
-        else:
+        else:  # in a chapter the first ones are ffmpeg's own
             tags.setdefault(plain, value)
     lines = []
     for header, tags in sections:
-        if header != b"[STREAM]":
-            lines += [header, *(name.upper().encode() + b"=" + tags[name] for name in tags)]
+        if header == b"[STREAM]":
+            continue
+        if header == b"[CHAPTER]":
+            top, bottom = map(int, tags["timebase"].split(b"/"))
+            for name in ("start", "end"):
+                tags[name] = b"%d" % max(0, int(tags[name]) - round(start * bottom / top))
+            if tags["end"] == b"0":
+                continue
+        lines += [header, *(name.upper().encode() + b"=" + tags[name] for name in tags)]
     return b"\n".join(lines) + b"\n"
 
 
@@ -294,12 +310,12 @@ def input_options(video):
 
 
 def read_tags(ffmpeg, video):
-    """Return the safe tags of a video, for run_ffmpeg, and a Report."""
+    """Return all tags of a video, for safe_tags, and a Report."""
     with tempfile.TemporaryFile() as text:
         options = [*input_options(video), "-f", "ffmetadata", "pipe:1"]
         worked, report = watch_ffmpeg(ffmpeg, options, stdout=text)
         text.seek(0)
-        return safe_tags(text.read() if worked else b""), report
+        return text.read() if worked else b"", report
 
 
 def choose_track(ffmpeg, video, report):
@@ -315,7 +331,13 @@ def choose_track(ffmpeg, video, report):
     return sorted(report.tracks).index(used) + 1 if used in report.tracks else None
 
 
-def run_ffmpeg(ffmpeg, video, output, options, progress, tags=b";FFMETADATA1\n"):
+def sound_start(ffmpeg, video, options):
+    """Return the second at which the sound starts, counted from the start of the video."""
+    options = [*input_options(video), *options, "-vn", "-af", "ashowinfo", "-frames:a", "1", "-f", "null", "-"]
+    return watch_ffmpeg(ffmpeg, options)[1].start or 0
+
+
+def run_ffmpeg(ffmpeg, video, output, options, progress, tags=safe_tags(b"")):
     """Convert a video. Return whether it worked, and a Report."""
     with tempfile.TemporaryFile() as text:
         text.write(tags)
@@ -394,15 +416,17 @@ def write_to_disk(path):
 def remove_leftovers(folder):
     """Delete old temporary files of runs that were killed."""
     try:
-        for entry in list(os.scandir(folder)):
-            if (
-                re.fullmatch(r"\.mp4-to-mp3-[0-9a-f]{8}\.mp3", entry.name)
-                and entry.is_file(follow_symlinks=False)
-                and time.time() - entry.stat(follow_symlinks=False).st_mtime > LEFTOVER_AGE
-            ):
-                os.unlink(entry.path)
-    except OSError:
-        pass  # a new folder, or one that may not be read
+        entries = list(os.scandir(folder))
+    except OSError:  # a new folder, or one that may not be read
+        return
+    for entry in entries:
+        if re.fullmatch(r"\.mp4-to-mp3-[0-9a-f]{8}\.mp3", entry.name):
+            try:
+                age = time.time() - entry.stat(follow_symlinks=False).st_mtime
+                if entry.is_file(follow_symlinks=False) and age > LEFTOVER_AGE:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
 
 
 def cut_off(video):
@@ -443,6 +467,7 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
     # Write to a temporary file so that a failed or interrupted conversion
     # never leaves a broken MP3 or damages an existing one. A new name each
     # time: a leftover that could not be deleted may be a second name of an MP3.
+    holding = False
     partial = output.with_name(f".mp4-to-mp3-{os.urandom(4).hex()}.mp3")
     try:
         try:
@@ -452,32 +477,16 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
             ) from error
-        tags, report = read_tags(ffmpeg, video)
+        text, report = read_tags(ffmpeg, video)
         number = track or choose_track(ffmpeg, video, report)
         options = ["-map", f"0:a:{number - 1}"] if number else []
+        start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in text else 0
         options += QUALITY[quality]
-        filters = []
         if set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround:
             # Mixing many channels into two can exceed full volume
-            filters = ["aformat=channel_layouts=stereo,alimiter=level=0"]
-
-        def run(*limit):
-            extra = [*limit, "-af", ",".join(filters)] if filters else []
-            return run_ffmpeg(ffmpeg, video, partial, [*options, *extra], progress, tags)
-
-        length = report.duration
-        if length and b"[CHAPTER]" in tags.split(b"\n"):
-            # Chapters count from the start of the picture. If the sound starts
-            # later or has gaps, silence keeps them in the right place.
-            filters.insert(0, "aresample=async=1:first_pts=0")
-            worked, report = run("-t", f"{length + 1:.3f}")
-            if worked and report.done > length + 0.5:
-                # The file is longer than it says, or its times are damaged and
-                # would add hours of silence: save the sound as it is
-                del filters[0]
-                worked, report = run()
-        else:
-            worked, report = run()
+            options += ["-af", "aformat=channel_layouts=stereo,alimiter=level=0"]
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, safe_tags(text, start))
+        holding = stop.held = True  # from here on, finish before stopping
         choices = report.choices()
         if not worked:
             if not report.opened and not report.error:
@@ -524,6 +533,8 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             partial.unlink(missing_ok=True)
         except OSError:  # Windows, if ffmpeg has not quite ended
             pass
+        if holding:
+            stop.release()
     return report
 
 
