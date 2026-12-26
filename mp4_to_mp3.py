@@ -1,12 +1,16 @@
 """Save the sound of a video as an MP3."""
 
 import argparse
+import errno
 import fnmatch
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
+import time
+import unicodedata
 from pathlib import Path
 
 # Used when no paths are given
@@ -25,14 +29,25 @@ QUALITY = {
     "high": ["-q:a", "0"],  # LAME's best variable rate
 }
 
-# Phones store where a video was recorded. Setting these tags to nothing keeps
-# the place out of the MP3, which people may share. ffmpeg ignores their case.
-# These are the usual ones. Others need a second run, see Report.places.
-PRIVATE_TAGS = [
-    "location", "location-eng", "recording_location",
-    "com.apple.quicktime.location.iso6709", "com.apple.quicktime.location.name",
-    "com.apple.quicktime.location.accuracy.horizontal",
-]
+# The only tags that reach the MP3, which people may share. Phones, cameras and
+# editors also store places, serial numbers and names under tags of their own.
+SAFE_TAGS = set(
+    "title subtitle artist album album_artist author composer lyricist conductor performer "
+    "publisher copyright genre date year track disc grouping description synopsis "
+    "lyrics language compilation bpm isrc show network episode_id episode_sort season_number "
+    "sort_name sort_artist sort_album sort_album_artist sort_composer sort_show "
+    "title-sort artist-sort album-sort".split()
+)
+CHAPTER_TAGS = {"timebase", "start", "end", "title"}
+
+# A place as devices write it, for example +52.5200+013.4050/
+PLACE = re.compile(rb"[+-]\d{2,6}\.\d+[+-]\d{3,7}\.\d+")
+
+# Outer parts of an MP4 file. Anything else at its end is not video.
+MP4_BOXES = {b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"sidx", b"mfra", b"free", b"skip", b"wide", b"uuid"}
+
+# A temporary file this old belongs to a run that was killed
+LEFTOVER_AGE = 7 * 24 * 60 * 60
 
 DESCRIPTION = """\
 Save the sound of a video as an MP3. Your videos are never changed.
@@ -128,6 +143,20 @@ def identity(path):
     return info.st_dev, info.st_ino
 
 
+def same_but_for_case(output, written):
+    """Whether output is an MP3 of this run under a name in other capitals."""
+    if fold(output) not in written:
+        return False
+    try:
+        return output.name not in os.listdir(output.parent)
+    except OSError:
+        return True
+
+
+def fold(path):
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
 def columns(text):
     """Room the text needs on a terminal. Asian scripts and emoji are wide."""
     return sum(2 if char > "\u10ff" else 1 for char in text)
@@ -180,7 +209,7 @@ class Report:
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
-        self.places = set()  # other tags with a place, such as LOCATION-nor
+        self.surround = set()  # those with more than two channels
         self.error = None
 
     def choices(self):
@@ -205,16 +234,15 @@ class Report:
         elif found := re.match(
             # Four spaces: ffmpeg 4.3 and older, and tracks 9.0 lists as a group
             r"\[info\]   (?:  )?Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?"
-            r": Audio: (none|apple_apac|ac4|mpegh_3d_audio)?",
+            r": Audio: (none|apple_apac|ac4|mpegh_3d_audio)?(?:.*? Hz, ([^,]+))?",
             line,
         ):
             if self.used is None:  # later ones describe the MP3
                 self.tracks[int(found[1])] = found[2]
                 if found[3]:
                     self.unreadable.add(int(found[1]))
-        elif found := re.match(r"(?i)\[info\]     ([^ :=]*location[^ :=]*) *: ", line):
-            if found[1].lower() not in PRIVATE_TAGS:
-                self.places.add(found[1])
+                elif found[4] not in (None, "mono", "stereo", "1 channels", "2 channels"):
+                    self.surround.add(int(found[1]))
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
@@ -224,23 +252,73 @@ class Report:
         return None
 
 
-def run_ffmpeg(ffmpeg, video, output, options, progress):
+def safe_tags(text):
+    """Keep only the safe tags of a text in ffmpeg's "ffmetadata" format."""
+    sections = [(b";FFMETADATA1", {})]
+    # A backslash joins the next character to the line, even a line break
+    for line in re.findall(rb"(?:\\.|[^\\\n])+", text, re.DOTALL):
+        if line in (b"[CHAPTER]", b"[STREAM]"):
+            sections.append((line, {}))
+            continue
+        key, _, value = line.partition(b"=")
+        header, tags = sections[-1]
+        name = key.decode("utf-8", "replace").lower()
+        if name.startswith("com.apple.quicktime."):
+            name = name[len("com.apple.quicktime."):]
+        plain = re.sub(r"-[a-z]{2,3}(-\w+)*$", "", name)  # title-eng
+        safe = CHAPTER_TAGS if header == b"[CHAPTER]" else SAFE_TAGS
+        if plain not in safe or PLACE.search(value):
+            continue
+        if name == plain:
+            tags[plain] = value
+        else:
+            tags.setdefault(plain, value)
+    lines = []
+    for header, tags in sections:
+        if header != b"[STREAM]":
+            lines += [header, *(name.upper().encode() + b"=" + tags[name] for name in tags)]
+    return b"\n".join(lines) + b"\n"
+
+
+def input_options(video):
+    # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4" as
+    # options or protocols.
+    return ["-format_whitelist", INPUT_FORMATS, "-i", f"file:{video}"]
+
+
+def read_tags(ffmpeg, video):
+    """Return the safe tags of a video, for run_ffmpeg, and a Report."""
+    with tempfile.TemporaryFile() as text:
+        options = [*input_options(video), "-f", "ffmetadata", "pipe:1"]
+        worked, report = watch_ffmpeg(ffmpeg, options, stdout=text)
+        text.seek(0)
+        return safe_tags(text.read() if worked else b""), report
+
+
+def run_ffmpeg(ffmpeg, video, output, options, progress, tags=b";FFMETADATA1\n"):
+    """Convert a video. Return whether it worked, and a Report."""
+    with tempfile.TemporaryFile() as text:
+        text.write(tags)
+        text.seek(0)
+        options = [
+            *input_options(video), "-f", "ffmetadata", "-i", "pipe:0",
+            "-map_metadata", "1", "-map_chapters", "1", *options, "-vn", f"file:{output}",
+        ]
+        return watch_ffmpeg(ffmpeg, options, progress, stdin=text)
+
+
+def watch_ffmpeg(ffmpeg, options, progress=None, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
     """Run ffmpeg to the end. Return whether it worked, and a Report."""
     report = Report()
     command = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y"]
-    command += ["-loglevel", "level+info", "-progress", "pipe:2"]
-    # "file:" stops ffmpeg reading names like "-a.mp4" or "a:b.mp4" as
-    # options or protocols.
-    command += ["-format_whitelist", INPUT_FORMATS, "-i", f"file:{video}"]
-    for tag in PRIVATE_TAGS:
-        command += ["-metadata", f"{tag}="]
-    command += [*options, "-vn", f"file:{output}"]
+    command += ["-loglevel", "level+info", "-progress", "pipe:2", *options]
     # Stopping while ffmpeg starts would leave it running, so wait for it
     stop.held = True
     try:
         process = subprocess.Popen(
             command,
-            stdout=subprocess.DEVNULL,
+            stdin=stdin,
+            stdout=stdout,
             stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
@@ -254,7 +332,7 @@ def run_ffmpeg(ffmpeg, video, output, options, progress):
             stop.release()
             for line in process.stderr:
                 percent = report.read(line.rstrip())
-                if percent is not None:
+                if percent is not None and progress:
                     progress(percent)
         except BaseException:
             process.kill()
@@ -266,6 +344,9 @@ def move(partial, output, force):
     """Give the finished MP3 its name. Without force, never replace a file."""
     if force:
         os.replace(partial, output)
+        return
+    if os.name == "nt":  # never replaces a file, on any disk
+        os.rename(partial, output)
         return
     try:
         os.link(partial, output)  # fails if output exists, in one step
@@ -280,11 +361,61 @@ def move(partial, output, force):
             raise
 
 
+def write_to_disk(path):
+    """Wait until the disk has the file, so that a power cut cannot empty it."""
+    try:
+        with open(path, "rb+") as file:
+            os.fsync(file.fileno())
+    except OSError as error:  # some network drives cannot do this
+        if error.errno in (errno.EIO, errno.ENOSPC, errno.EDQUOT):
+            raise ConversionError(f"cannot save the MP3 ({error.strerror})") from error
+
+
+def remove_leftovers(folder):
+    """Delete old temporary files of runs that were killed."""
+    try:
+        for entry in list(os.scandir(folder)):
+            if (
+                re.fullmatch(r"\.mp4-to-mp3-[0-9a-f]{8}\.mp3", entry.name)
+                and entry.is_file(follow_symlinks=False)
+                and time.time() - entry.stat(follow_symlinks=False).st_mtime > LEFTOVER_AGE
+            ):
+                os.unlink(entry.path)
+    except OSError:
+        pass  # a new folder, or one that may not be read
+
+
+def cut_off(video):
+    """Whether the end of an MP4 or AVI file is missing. ffmpeg does not always say so."""
+    with open(video, "rb") as file:
+        size = file.seek(0, os.SEEK_END)
+        file.seek(0)
+        start = file.read(12)
+        if start[:4] == b"RIFF" and start[8:] == b"AVI ":
+            return int.from_bytes(start[4:8], "little") + 8 > size
+        if start[4:8] not in MP4_BOXES:
+            return False
+        at = 0
+        while at < size:
+            file.seek(at)
+            header = file.read(16)
+            if len(header) < 8:
+                return any(header)  # not if it is only padding
+            length = int.from_bytes(header[:4], "big")
+            if header[4:8] not in MP4_BOXES or length == 0:  # 0: up to the end
+                return False
+            if length == 1:
+                length = int.from_bytes(header[8:16], "big")
+            if length < 8:
+                return False
+            at += length
+        return at > size
+
+
 def convert(ffmpeg, video, output, track, quality, force, progress):
     """Write the sound of video to output. Return a Report."""
     try:
-        with open(video, "rb"):
-            pass
+        end_missing = cut_off(video)
     except OSError as error:
         raise ConversionError(f"cannot read it ({error.strerror})") from error
 
@@ -301,18 +432,27 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             raise ConversionError(
                 f"cannot write to the folder {output.parent} ({error.strerror})"
             ) from error
+        tags, report = read_tags(ffmpeg, video)
+        filters = []
+        if b"[CHAPTER]" in tags.split(b"\n"):
+            # Chapters count from the start of the picture. If the sound starts
+            # later or has gaps, silence keeps them in the right place.
+            filters.append("aresample=async=1:first_pts=0")
+            if report.duration:  # damaged times must not add hours of it
+                options += ["-t", f"{report.duration + 1:.3f}"]
+        if set(sorted(report.tracks)[track - 1:track] if track else report.tracks) & report.surround:
+            # Mixing many channels into two can exceed full volume
+            filters.append("aformat=channel_layouts=stereo,alimiter=level=0")
+        if filters:
+            options += ["-af", ",".join(filters)]
         options += QUALITY[quality]
-        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
         choices = report.choices()
         # iPhones can put a spatial track that ffmpeg cannot read first
         wrong = report.unreadable and (report.used is None or report.used in report.unreadable)
         if not worked and wrong and choices and not track:
             options += ["-map", f"0:a:{min(choices) - 1}"]
-            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
-        if worked and report.places:
-            for tag in report.places:
-                options += ["-metadata", f"{tag}="]
-            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress)
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
         if not worked:
             if not report.opened and not report.error:
                 raise ConversionError(
@@ -340,6 +480,9 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             raise ConversionError(
                 "no sound could be read. The video may be damaged or only partly downloaded"
             )
+        if end_missing and not report.error:
+            report.error = "the end of the file is missing"
+        write_to_disk(partial)
         try:
             move(partial, output, force)
         except FileExistsError as error:
@@ -444,7 +587,9 @@ def run():
 
     live = LiveLine()
     saved = failed = skipped = damaged = 0
-    written = set()  # path and identity of every MP3 made in this run
+    written = set()  # paths and identity of every MP3 made in this run
+
+    tidied = set()  # folders without old temporary files
 
     def fail(path, error):
         nonlocal failed
@@ -480,7 +625,11 @@ def run():
         try:
             # os.path, unlike Path, does not raise for a folder that may not be opened
             if os.path.exists(output):
-                if output in written or identity(output) in written:
+                if (
+                    output in written
+                    or identity(output) in written
+                    or same_but_for_case(output, written)
+                ):
                     raise ConversionError(
                         f"{output} was already made in this run. Rename this "
                         "video, or save it in another folder with -o"
@@ -488,17 +637,22 @@ def run():
                 if identity(output) == identity(video):
                     raise ConversionError("this is already an MP3")
                 if not arguments.force:
+                    if os.path.isfile(output) and not os.path.getsize(output):
+                        raise ConversionError(f"{output} exists but is empty (--force replaces it)")
                     skipped += 1
                     live.clear()
                     print(f"Skipped: {output} already exists (--force replaces it)", flush=True)
                     continue
+            if output.parent not in tidied:
+                tidied.add(output.parent)
+                remove_leftovers(output.parent)
             live.show(before, video.name)
             report = convert(
                 ffmpeg, video, output,
                 arguments.track, arguments.quality, arguments.force,
                 lambda percent: live.show(before, video.name, f"  {percent:.0f}%"),
             )
-            written |= {output, identity(output)}
+            written |= {output, identity(output), fold(output)}
         except ConversionError as error:
             fail(video, error)
             continue
@@ -530,14 +684,22 @@ def main():
         if number and signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):
             signal.signal(number, stop.signal)
     try:
-        sys.exit(run())
+        try:
+            sys.exit(run())
+        finally:  # Python itself would end with 120 if this fails later
+            for stream in (sys.stdout, sys.stderr):
+                if stream:
+                    stream.flush()
     except KeyboardInterrupt:
         sys.exit(130)
     except OSError as error:  # the messages cannot be written any more
         nowhere = os.open(os.devnull, os.O_WRONLY)
         os.dup2(nowhere, 1)
         if not isinstance(error, BrokenPipeError):
-            sys.exit(f"Stopped: {error.strerror}")
+            try:
+                print(f"Stopped: {error.strerror}", file=sys.stderr, flush=True)
+            except OSError:
+                pass
         os.dup2(nowhere, 2)  # for example: mp4-to-mp3 Videos | head
         sys.exit(1)
 
