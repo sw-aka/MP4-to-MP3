@@ -43,11 +43,19 @@ CHAPTER_TAGS = {"timebase", "start", "end", "title"}
 
 # A place as devices write it, for example +52.5200+013.4050/
 PLACE = re.compile(rb"[+-]\d{2,6}\.\d+[+-]\d{3,7}\.\d+")
-# The day at the start of a date, or else its year. Not the time of day.
-DAY = re.compile(rb"^\d{4}(?:[-:/.]?\d\d){0,2}|(?<!\d)\d{4}(?!\d)")
+# The day at the start of a date, or else its year. Not the time of day, which
+# can be four digits too.
+DAY = re.compile(rb"^\d{4}(?! +\d{4}$)(?:[-:/.]?\d\d){0,2}|(?<!\d)(?:19|20)\d\d(?!\d)")
 
 # Outer parts of an MP4 file. Anything else at its end is not video.
 MP4_BOXES = {b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"sidx", b"mfra", b"free", b"skip", b"wide", b"uuid"}
+
+# What ffmpeg calls sound that is not surround
+FEW_CHANNELS = (None, "mono", "stereo", "1 channels", "2 channels")
+
+# Mixing many channels into two can exceed full volume. The limiter holds back
+# the last few milliseconds, so add some silence.
+LIMITER = ["-af", "aformat=channel_layouts=stereo,apad=pad_len=1000,alimiter=level=0"]
 
 # A temporary file this old belongs to a run that was killed
 LEFTOVER_AGE = 7 * 24 * 60 * 60
@@ -148,12 +156,13 @@ def identity(path):
     return info.st_dev, info.st_ino
 
 
-def same_but_for_case(output, written):
+def same_but_for_case(output, spellings):
     """Whether output is an MP3 of this run under a name in other capitals."""
-    if fold(output) not in written:
+    names = spellings.get(fold(output))
+    if not names:
         return False
-    try:
-        return output.name not in os.listdir(output.parent)
+    try:  # separate files are listed under each of the names
+        return not {output.name, *names} <= set(os.listdir(output.parent))
     except OSError:
         return True
 
@@ -217,6 +226,7 @@ class Report:
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
         self.surround = set()  # those with more than two channels, as decimal numbers
+        self.turned_surround = False  # the sound got more channels on the way, as in TV recordings
         self.error = None
 
     def choices(self):
@@ -252,10 +262,12 @@ class Report:
                 self.tracks[int(found[1])] = found[2]
                 if found[3]:
                     self.unreadable.add(int(found[1]))
-                elif found[4] not in (None, "mono", "stereo", "1 channels", "2 channels"):
+                elif found[4] not in FEW_CHANNELS:
                     self.surround.add(int(found[1]))
         elif found := re.match(r"\[Parsed_ashowinfo_0 @ \w+\] \[info\] n:0 .*?pts_time:([\d.]+(?:e-\d+)?)", line):
             self.start = float(found[1])
+        elif found := re.search(r"\[info\] Reconfiguring filter graph because .* Hz, ([^,]+), (?:flt|dbl)", line):
+            self.turned_surround |= found[1] not in FEW_CHANNELS
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
@@ -512,11 +524,13 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         options = ["-map", f"0:a:{number - 1}"] if number else []
         start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in (text or b"") else 0
         options += QUALITY[quality]
-        if set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround:
-            # Mixing many channels into two can exceed full volume. The limiter
-            # holds back the last few milliseconds, so add some silence.
-            options += ["-af", "aformat=channel_layouts=stereo,apad=pad_len=1000,alimiter=level=0"]
-        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, safe_tags(text or b"", start))
+        surround = set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround
+        if surround:
+            options += LIMITER
+        tags = safe_tags(text or b"", start)
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
+        if worked and report.turned_surround and not surround:
+            worked, report = run_ffmpeg(ffmpeg, video, partial, options + LIMITER, progress, tags)
         holding = stop.held = True  # from here on, finish before stopping
         choices = report.choices()
         if not worked:
@@ -658,6 +672,7 @@ def run():
     live = LiveLine()
     saved = failed = skipped = damaged = 0
     written = set()  # paths and identity of every MP3 made in this run
+    spellings = {}  # their names, by path without regard to capitals
 
     tidied = set()  # folders without old temporary files
 
@@ -698,7 +713,7 @@ def run():
                 if (
                     output in written
                     or identity(output) in written
-                    or same_but_for_case(output, written)
+                    or same_but_for_case(output, spellings)
                 ):
                     raise ConversionError(
                         f"{output} was already made in this run. Rename this "
@@ -722,7 +737,8 @@ def run():
                 arguments.track, arguments.quality, arguments.force,
                 lambda percent: live.show(before, video.name, f"  {percent:.0f}%"),
             )
-            written |= {output, identity(output), fold(output)}
+            written |= {output, identity(output)}
+            spellings.setdefault(fold(output), set()).add(output.name)
         except ConversionError as error:
             fail(video, error)
             continue
