@@ -271,6 +271,9 @@ class Report:
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
         elif found := re.match(r"(?:\[[^]]* @ \w+\] )*\[(?:error|fatal)\] (.*)", line):
+            # The times of joined recordings can jump back. No sound is lost then.
+            if found[1].startswith("Application provided invalid, non monotonically increasing dts"):
+                return None
             # The last line is often only "Error opening output files"
             if not (self.error and found[1].startswith("Error opening output")):
                 self.error = found[1]
