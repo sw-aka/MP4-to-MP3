@@ -48,9 +48,9 @@ mp4-to-mp3 Videos -o Music
 ```
 
 - It reads MP4, M4V, MOV, MKV, WebM and AVI videos. Subfolders are not searched.
-- Titles, artists, chapters and other music tags are kept. Everything else that
-  phones and cameras store in a video, such as the GPS position and the phone
-  model, is left out of the MP3. A date can remain.
+- Titles, artists, chapters and other music tags are kept, also a date. Comments
+  and everything else that phones and cameras store in a video, such as the GPS
+  position, the phone model and the time of day, are left out of the MP3.
 - An MP3 that already exists is skipped. Add `--force` to replace it.
 - If one file fails, the others are still converted.
 - Your videos are never changed.

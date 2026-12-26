@@ -1,6 +1,7 @@
 """Save the sound of a video as an MP3."""
 
 import argparse
+import contextlib
 import errno
 import fnmatch
 import os
@@ -42,6 +43,8 @@ CHAPTER_TAGS = {"timebase", "start", "end", "title"}
 
 # A place as devices write it, for example +52.5200+013.4050/
 PLACE = re.compile(rb"[+-]\d{2,6}\.\d+[+-]\d{3,7}\.\d+")
+# The day at the start of a date, or else its year. Not the time of day.
+DAY = re.compile(rb"^\d{4}(?:[-:/.]?\d\d){0,2}|(?<!\d)\d{4}(?!\d)")
 
 # Outer parts of an MP4 file. Anything else at its end is not video.
 MP4_BOXES = {b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"sidx", b"mfra", b"free", b"skip", b"wide", b"uuid"}
@@ -83,7 +86,9 @@ class Stop:
         if self.held:
             self.waiting = True
         else:
-            self.held = True  # let the clean-up finish if more signals follow
+            # Let the clean-up finish if more signals follow. Python drops an
+            # exception in some rare places: then release raises it again.
+            self.held = self.waiting = True
             raise KeyboardInterrupt
 
     def release(self):
@@ -211,7 +216,7 @@ class Report:
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
         self.silent = False  # nothing was written to the MP3
-        self.surround = set()  # those with more than two channels
+        self.surround = set()  # those with more than two channels, as decimal numbers
         self.error = None
 
     def choices(self):
@@ -240,7 +245,7 @@ class Report:
         elif found := re.match(
             # Four spaces: ffmpeg 4.3 and older, and tracks 9.0 lists as a group
             r"\[info\]   (?:  )?Stream #0:(\d{1,9})(?:\[\w+\])?(?:\(([^)]*)\))?"
-            r": Audio: (none|apple_apac|ac4|mpegh_3d_audio)?(?:.*? Hz, ([^,]+))?",
+            r": Audio: (none|apple_apac|ac4|mpegh_3d_audio)?(?:.*? Hz, ([^,]+), (?:flt|dbl))?",
             line,
         ):
             if self.used is None:  # later ones describe the MP3
@@ -249,7 +254,7 @@ class Report:
                     self.unreadable.add(int(found[1]))
                 elif found[4] not in (None, "mono", "stereo", "1 channels", "2 channels"):
                     self.surround.add(int(found[1]))
-        elif found := re.match(r"\[Parsed_ashowinfo_0 @ \w+\] \[info\] n:0 .*?pts_time:([\d.]+)", line):
+        elif found := re.match(r"\[Parsed_ashowinfo_0 @ \w+\] \[info\] n:0 .*?pts_time:([\d.]+(?:e-\d+)?)", line):
             self.start = float(found[1])
         elif re.match(r"(?:\[[^]]* @ \w+\] )*\[warning\] Output file is empty", line):
             self.silent = True
@@ -281,8 +286,11 @@ def safe_tags(text, start=0):
         safe = CHAPTER_TAGS if header == b"[CHAPTER]" else SAFE_TAGS
         if plain not in safe or PLACE.search(value):
             continue
-        if plain == "date":
-            value = re.sub(rb"(\d)T\d\d.*", rb"\1", value, flags=re.DOTALL)  # not the time of day
+        if plain in ("date", "year"):
+            day = DAY.search(value)
+            if not day:
+                continue
+            value = day[0]
         # ffmpeg writes this line break unmarked, but stops reading at it
         value = re.sub(rb"\r(\\\n)?", rb"\\\n", value)
         if name == plain and header != b"[CHAPTER]":
@@ -297,7 +305,7 @@ def safe_tags(text, start=0):
             top, bottom = map(int, tags["timebase"].split(b"/"))
             for name in ("start", "end"):
                 tags[name] = b"%d" % max(0, int(tags[name]) - round(start * bottom / top))
-            if tags["end"] == b"0":
+            if start and tags["end"] == b"0":
                 continue
         lines += [header, *(name.upper().encode() + b"=" + tags[name] for name in tags)]
     return b"\n".join(lines) + b"\n"
@@ -309,13 +317,29 @@ def input_options(video):
     return ["-format_whitelist", INPUT_FORMATS, "-i", f"file:{video}"]
 
 
+def tags_file(tags=b""):
+    """Return an open temporary file. ffmpeg reads or writes tags there."""
+    try:
+        file = tempfile.TemporaryFile()
+        try:
+            file.write(tags)
+            file.seek(0)
+        except OSError:
+            with contextlib.suppress(OSError):
+                file.close()
+            raise
+    except OSError as error:
+        raise ConversionError(f"cannot write a temporary file ({error.strerror or error})") from error
+    return file
+
+
 def read_tags(ffmpeg, video):
-    """Return all tags of a video, for safe_tags, and a Report."""
-    with tempfile.TemporaryFile() as text:
+    """Return all tags of a video, for safe_tags, or None, and a Report."""
+    with tags_file() as text:
         options = [*input_options(video), "-f", "ffmetadata", "pipe:1"]
         worked, report = watch_ffmpeg(ffmpeg, options, stdout=text)
         text.seek(0)
-        return text.read() if worked else b"", report
+        return text.read() if worked else None, report
 
 
 def choose_track(ffmpeg, video, report):
@@ -339,9 +363,7 @@ def sound_start(ffmpeg, video, options):
 
 def run_ffmpeg(ffmpeg, video, output, options, progress, tags=safe_tags(b"")):
     """Convert a video. Return whether it worked, and a Report."""
-    with tempfile.TemporaryFile() as text:
-        text.write(tags)
-        text.seek(0)
+    with tags_file(tags) as text:
         options = [
             *input_options(video), "-f", "ffmetadata", "-i", "pipe:0",
             "-map_metadata", "1", "-map_chapters", "1", *options, "-vn", f"file:{output}",
@@ -462,6 +484,8 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
     try:
         end_missing = cut_off(video)
     except OSError as error:
+        if os.path.exists(video) and not os.path.isfile(video):
+            raise ConversionError("this is not an ordinary file. Save the video to disk first") from error
         raise ConversionError(f"cannot read it ({error.strerror or error})") from error
 
     # Write to a temporary file so that a failed or interrupted conversion
@@ -480,12 +504,12 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         text, report = read_tags(ffmpeg, video)
         number = track or choose_track(ffmpeg, video, report)
         options = ["-map", f"0:a:{number - 1}"] if number else []
-        start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in text else 0
+        start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in (text or b"") else 0
         options += QUALITY[quality]
         if set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround:
             # Mixing many channels into two can exceed full volume
             options += ["-af", "aformat=channel_layouts=stereo,alimiter=level=0"]
-        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, safe_tags(text, start))
+        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, safe_tags(text or b"", start))
         holding = stop.held = True  # from here on, finish before stopping
         choices = report.choices()
         if not worked:
@@ -517,6 +541,8 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
             )
         if end_missing and not report.error:
             report.error = "the end of the file is missing"
+        if text is None and not report.error:
+            report.error = "its title and other tags could not be read"
         write_to_disk(partial)
         try:
             move(partial, output, force)
