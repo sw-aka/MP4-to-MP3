@@ -204,7 +204,9 @@ class Report:
 
     def __init__(self):
         self.opened = False
-        self.duration = 0
+        self.duration = 0  # as the file says, which can be wrong
+        self.tags_next = False  # the second input, see run_ffmpeg, has a duration too
+        self.done = 0  # seconds of sound written
         self.tracks = {}  # language of each audio track, by stream number
         self.unreadable = set()  # those ffmpeg has no decoder for
         self.used = None  # stream number of the saved track
@@ -222,13 +224,18 @@ class Report:
 
     def read(self, line):
         """Take in one line. Return how much is done in percent, if it says so."""
-        if found := re.match(r"out_time_us=(\d{1,18})$", line):
+        # Both are microseconds. ffmpeg 4.0 has only the wrongly named one.
+        if found := re.match(r"out_time_[mu]s=(\d{1,18})$", line):
+            self.done = int(found[1]) / 1_000_000
             if self.duration:
-                return min(int(found[1]) / 10_000 / self.duration, 100)
+                return min(self.done * 100 / self.duration, 100)
         elif line.startswith("[info] Input #0"):
             self.opened = True
+        elif line.startswith("[info] Input #1"):
+            self.tags_next = True
         elif found := re.match(r"\[info\]   Duration: (\d{1,9}):(\d\d):(\d\d\.\d{1,6}),", line):
-            self.duration = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3])
+            if not self.tags_next:
+                self.duration = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3])
         elif found := re.match(r"\[info\]   Stream #0:(\d{1,9}) -> ", line):
             self.used = int(found[1])
         elif found := re.match(
@@ -293,6 +300,19 @@ def read_tags(ffmpeg, video):
         worked, report = watch_ffmpeg(ffmpeg, options, stdout=text)
         text.seek(0)
         return safe_tags(text.read() if worked else b""), report
+
+
+def choose_track(ffmpeg, video, report):
+    """Return the number of the audio track to save, or None if ffmpeg may choose."""
+    choices = report.choices()
+    if len(report.tracks) < 2 or not choices:
+        return None
+    options = [*input_options(video), "-vn", "-t", "0", "-f", "null", "-"]
+    used = watch_ffmpeg(ffmpeg, options)[1].used
+    # iPhones can put a spatial track that ffmpeg cannot read first
+    if report.unreadable and (used is None or used in report.unreadable):
+        return min(choices)
+    return sorted(report.tracks).index(used) + 1 if used in report.tracks else None
 
 
 def run_ffmpeg(ffmpeg, video, output, options, progress, tags=b";FFMETADATA1\n"):
@@ -392,7 +412,8 @@ def cut_off(video):
         file.seek(0)
         start = file.read(12)
         if start[:4] == b"RIFF" and start[8:] == b"AVI ":
-            return int.from_bytes(start[4:8], "little") + 8 > size
+            stated = int.from_bytes(start[4:8], "little")  # some writers count 8 bytes too many
+            return size < stated < 0xFFFFFFFF
         if start[4:8] not in MP4_BOXES:
             return False
         at = 0
@@ -400,7 +421,7 @@ def cut_off(video):
             file.seek(at)
             header = file.read(16)
             if len(header) < 8:
-                return any(header)  # not if it is only padding
+                return header[0] == 0 and any(header)  # not for a line break or padding
             length = int.from_bytes(header[:4], "big")
             if header[4:8] not in MP4_BOXES or length == 0:  # 0: up to the end
                 return False
@@ -417,13 +438,12 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
     try:
         end_missing = cut_off(video)
     except OSError as error:
-        raise ConversionError(f"cannot read it ({error.strerror})") from error
+        raise ConversionError(f"cannot read it ({error.strerror or error})") from error
 
     # Write to a temporary file so that a failed or interrupted conversion
     # never leaves a broken MP3 or damages an existing one. A new name each
     # time: a leftover that could not be deleted may be a second name of an MP3.
     partial = output.with_name(f".mp4-to-mp3-{os.urandom(4).hex()}.mp3")
-    options = ["-map", f"0:a:{track - 1}"] if track else []
     try:
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -433,26 +453,32 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
                 f"cannot write to the folder {output.parent} ({error.strerror})"
             ) from error
         tags, report = read_tags(ffmpeg, video)
+        number = track or choose_track(ffmpeg, video, report)
+        options = ["-map", f"0:a:{number - 1}"] if number else []
+        options += QUALITY[quality]
         filters = []
-        if b"[CHAPTER]" in tags.split(b"\n"):
+        if set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround:
+            # Mixing many channels into two can exceed full volume
+            filters = ["aformat=channel_layouts=stereo,alimiter=level=0"]
+
+        def run(*limit):
+            extra = [*limit, "-af", ",".join(filters)] if filters else []
+            return run_ffmpeg(ffmpeg, video, partial, [*options, *extra], progress, tags)
+
+        length = report.duration
+        if length and b"[CHAPTER]" in tags.split(b"\n"):
             # Chapters count from the start of the picture. If the sound starts
             # later or has gaps, silence keeps them in the right place.
-            filters.append("aresample=async=1:first_pts=0")
-            if report.duration:  # damaged times must not add hours of it
-                options += ["-t", f"{report.duration + 1:.3f}"]
-        if set(sorted(report.tracks)[track - 1:track] if track else report.tracks) & report.surround:
-            # Mixing many channels into two can exceed full volume
-            filters.append("aformat=channel_layouts=stereo,alimiter=level=0")
-        if filters:
-            options += ["-af", ",".join(filters)]
-        options += QUALITY[quality]
-        worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
+            filters.insert(0, "aresample=async=1:first_pts=0")
+            worked, report = run("-t", f"{length + 1:.3f}")
+            if worked and report.done > length + 0.5:
+                # The file is longer than it says, or its times are damaged and
+                # would add hours of silence: save the sound as it is
+                del filters[0]
+                worked, report = run()
+        else:
+            worked, report = run()
         choices = report.choices()
-        # iPhones can put a spatial track that ffmpeg cannot read first
-        wrong = report.unreadable and (report.used is None or report.used in report.unreadable)
-        if not worked and wrong and choices and not track:
-            options += ["-map", f"0:a:{min(choices) - 1}"]
-            worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, tags)
         if not worked:
             if not report.opened and not report.error:
                 raise ConversionError(
