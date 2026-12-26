@@ -765,14 +765,19 @@ def main():
         if stream:  # None if the caller closed it
             stream.reconfigure(errors="backslashreplace")
     # Closing the terminal or stopping the program cleans up like Ctrl-C does
+    handled = []
     for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, name, None)  # not every system has them all
         if number and signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):
             signal.signal(number, stop.signal)
+            handled.append(number)
     try:
         try:
             sys.exit(run())
-        finally:  # Python itself would end with 120 if this fails later
+        finally:
+            for number in handled:  # Python would show an error while it ends
+                signal.signal(number, signal.SIG_DFL)
+            # Python itself would end with 120 if this fails later
             for stream in (sys.stdout, sys.stderr):
                 if stream:
                     stream.flush()
