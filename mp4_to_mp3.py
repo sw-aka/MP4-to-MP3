@@ -293,6 +293,8 @@ def safe_tags(text, start=0):
             value = day[0]
         # ffmpeg writes this line break unmarked, but stops reading at it
         value = re.sub(rb"\r(\\\n)?", rb"\\\n", value)
+        if value.endswith(b"\\"):  # ffmpeg would join the next line to it
+            value += b" "
         if name == plain and header != b"[CHAPTER]":
             tags[plain] = value
         else:  # in a chapter the first ones are ffmpeg's own
@@ -307,7 +309,11 @@ def safe_tags(text, start=0):
                 tags[name] = b"%d" % max(0, int(tags[name]) - round(start * bottom / top))
             if start and tags["end"] == b"0":
                 continue
-        lines += [header, *(name.upper().encode() + b"=" + tags[name] for name in tags)]
+        lines.append(header)
+        for name, value in tags.items():
+            if name in ("timebase", "start", "end"):
+                name = name.upper()
+            lines.append(name.encode() + b"=" + value)
     return b"\n".join(lines) + b"\n"
 
 
@@ -507,8 +513,9 @@ def convert(ffmpeg, video, output, track, quality, force, progress):
         start = sound_start(ffmpeg, video, options) if b"\n[CHAPTER]\n" in (text or b"") else 0
         options += QUALITY[quality]
         if set(sorted(report.tracks)[number - 1:number] if number else report.tracks) & report.surround:
-            # Mixing many channels into two can exceed full volume
-            options += ["-af", "aformat=channel_layouts=stereo,alimiter=level=0"]
+            # Mixing many channels into two can exceed full volume. The limiter
+            # holds back the last few milliseconds, so add some silence.
+            options += ["-af", "aformat=channel_layouts=stereo,apad=pad_len=1000,alimiter=level=0"]
         worked, report = run_ffmpeg(ffmpeg, video, partial, options, progress, safe_tags(text or b"", start))
         holding = stop.held = True  # from here on, finish before stopping
         choices = report.choices()
